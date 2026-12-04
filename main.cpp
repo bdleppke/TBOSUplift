@@ -357,7 +357,7 @@ bool UpLift::TryInitializeDevices()
 
   configs::MotionMagicConfigs &mm = cfg.MotionMagic;
   mm.MotionMagicCruiseVelocity = 85_tps;
-  mm.MotionMagicAcceleration = 120_tr_per_s_sq;
+  mm.MotionMagicAcceleration = 1120_tr_per_s_sq;
   mm.MotionMagicJerk = 0_tr_per_s_cu;
 
   configs::Slot0Configs &slot0 = cfg.Slot0;
