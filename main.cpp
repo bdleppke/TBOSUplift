@@ -102,6 +102,22 @@ private:
   std::atomic<double> cabPos{0.0};
   std::atomic<double> tailPos{0.0};
 
+  // True from the moment a phone starts a move in that zone until it is
+  // stopped. Used only to stop phone-started moves if the phone goes away.
+  std::atomic<bool> cabPhoneMove{false};
+  std::atomic<bool> tailPhoneMove{false};
+
+  // Closer than this (rotations, ~0.2% of travel) counts as "arrived". Without
+  // it, every disconnect would re-capture the resting position as the new
+  // target and the platform could creep down a little each time.
+  static constexpr double arrivedTolerance = 2.0;
+
+  static constexpr bool isUnfinishedMove(bool phoneMove, double target, double pos)
+  {
+    const double remaining = target > pos ? target - pos : pos - target;
+    return phoneMove && remaining > arrivedTolerance;
+  }
+
   static double clampPercent(double p) { return std::max(0.0, std::min(100.0, p)); }
 
   // True once all four motors have been configured and their saved positions
@@ -129,11 +145,13 @@ public:
   void SetCabPercent(double percent)
   {
     cabTargetRotations = clampPercent(percent) * percentFullScaleCab / 100.0;
+    cabPhoneMove = true;
     std::cout << "Processing cab target " << cabTargetRotations.load() << std::endl;
   }
   void SetTailPercent(double percent)
   {
     tailTargetRotations = clampPercent(percent) * percentFullScaleTail / 100.0;
+    tailPhoneMove = true;
     std::cout << "Processing tail target " << tailTargetRotations.load() << std::endl;
   }
   void SetPositionFrom0To100(double cab, double tail)
@@ -203,17 +221,63 @@ public:
   // ---- Zone-level helpers for the BLE command protocol (RAISE/LOWER/STOP/SET) ----
   // Each one only changes its own zone's target; the other zone is untouched.
   // RAISE/LOWER drive into the limit switches, same as the physical buttons.
-  void RaiseCab() { cabTargetRotations = maxliftCab; }
-  void LowerCab() { cabTargetRotations = 0.0; }
-  void RaiseTail() { tailTargetRotations = maxliftTail; }
-  void LowerTail() { tailTargetRotations = 0.0; }
+  void RaiseCab()
+  {
+    cabTargetRotations = maxliftCab;
+    cabPhoneMove = true;
+  }
+  void LowerCab()
+  {
+    cabTargetRotations = 0.0;
+    cabPhoneMove = true;
+  }
+  void RaiseTail()
+  {
+    tailTargetRotations = maxliftTail;
+    tailPhoneMove = true;
+  }
+  void LowerTail()
+  {
+    tailTargetRotations = 0.0;
+    tailPhoneMove = true;
+  }
 
   // STOP holds the zone where it is right now. Because
   // ApplySyncedPositionControl() re-commands position every tick, "stop" means
   // "set the target to the current position" -- the motors actively hold there
   // rather than being cut to neutral.
-  void StopCab() { cabTargetRotations = cabPos.load(); }
-  void StopTail() { tailTargetRotations = tailPos.load(); }
+  void StopCab()
+  {
+    cabTargetRotations = cabPos.load();
+    cabPhoneMove = false;
+  }
+  void StopTail()
+  {
+    tailTargetRotations = tailPos.load();
+    tailPhoneMove = false;
+  }
+
+  // ---- Stop if the phone goes away ----
+  // True while a move started from the phone has not reached its target yet.
+  bool CabPhoneMoveActive() { return isUnfinishedMove(cabPhoneMove, cabTargetRotations, cabPos); }
+  bool TailPhoneMoveActive() { return isUnfinishedMove(tailPhoneMove, tailTargetRotations, tailPos); }
+  bool PhoneMoveActive() { return CabPhoneMoveActive() || TailPhoneMoveActive(); }
+
+  // Stops and holds any unfinished phone-started move. Does nothing if the
+  // platform is already at its target. A held physical button still wins: the
+  // main loop rewrites the targets every tick while one is pressed.
+  // Thread-safe: only touches atomics.
+  void StopPhoneMoves(const char *reason)
+  {
+    const bool cab = CabPhoneMoveActive();
+    const bool tail = TailPhoneMoveActive();
+    if (cab)
+      StopCab();
+    if (tail)
+      StopTail();
+    if (cab || tail)
+      std::cerr << "[BLE] " << reason << " -- platform stopped" << std::endl;
+  }
 };
 
 // Function to calculate the closest position
@@ -823,8 +887,15 @@ public:
 
     object_->registerMethod("WriteValue")
         .onInterface("org.bluez.GattCharacteristic1")
-        .implementedAs([this](std::vector<uint8_t> value, std::map<std::string, sdbus::Variant>)
-                       { onWriteValue(value); });
+        .implementedAs([this](std::vector<uint8_t> value, std::map<std::string, sdbus::Variant> options)
+                       {
+                         // BlueZ says which phone sent the write.
+                         std::string device;
+                         auto it = options.find("device");
+                         if (it != options.end() && it->second.containsValueOfType<sdbus::ObjectPath>())
+                           device = it->second.get<sdbus::ObjectPath>();
+                         onWriteValue(value, device);
+                       });
 
     object_->registerMethod("StartNotify")
         .onInterface("org.bluez.GattCharacteristic1")
@@ -834,7 +905,11 @@ public:
     object_->registerMethod("StopNotify")
         .onInterface("org.bluez.GattCharacteristic1")
         .implementedAs([this]()
-                       { notifying_ = false; });
+                       {
+                         notifying_ = false;
+                         if (onStopNotify)
+                           onStopNotify();
+                       });
 
     object_->registerProperty("UUID")
         .onInterface("org.bluez.GattCharacteristic1")
@@ -869,7 +944,9 @@ public:
     object_->finishRegistration();
   }
 
-  std::function<void(const std::vector<uint8_t> &)> onWrite;
+  // (value, D-Bus path of the phone that wrote it -- empty if unknown)
+  std::function<void(const std::vector<uint8_t> &, const std::string &)> onWrite;
+  std::function<void()> onStopNotify;
   std::function<std::vector<uint8_t>()> onRead;
 
   const std::string &uuid() const { return uuid_; }
@@ -897,7 +974,7 @@ private:
     std::lock_guard<std::mutex> lock(valueMutex_);
     return lastValue_;
   }
-  void onWriteValue(const std::vector<uint8_t> &value)
+  void onWriteValue(const std::vector<uint8_t> &value, const std::string &device)
   {
     {
       std::lock_guard<std::mutex> lock(valueMutex_);
@@ -907,7 +984,7 @@ private:
     {
       try
       {
-        onWrite(value);
+        onWrite(value, device);
       }
       catch (const std::exception &e)
       {
@@ -982,8 +1059,36 @@ private:
   std::unique_ptr<sdbus::IObject> object_;
 };
 
+// Asks BlueZ whether a phone is still connected. Any error (device gone, BlueZ
+// restarted, no answer in time) counts as "not connected", so the platform
+// stops when in doubt.
+static bool isPhoneConnected(sdbus::IProxy &device)
+{
+  try
+  {
+    sdbus::Variant connected;
+    device.callMethod("Get")
+        .onInterface("org.freedesktop.DBus.Properties")
+        .withTimeout(std::chrono::seconds(1))
+        .withArguments(std::string("org.bluez.Device1"), std::string("Connected"))
+        .storeResultsTo(connected);
+    return connected.get<bool>();
+  }
+  catch (const sdbus::Error &e)
+  {
+    std::cerr << "[BLE] Could not check the phone connection: " << e.getName() << ": " << e.getMessage() << std::endl;
+    return false;
+  }
+}
+
 static void runBleGattServer(UpLift &uplift)
 {
+  // The phone that sent the latest command. Written by the sdbus event-loop
+  // thread, read by the loop at the bottom of this function. Declared first so
+  // it outlives the Bluetooth objects that use it.
+  std::mutex commanderMutex;
+  std::string commanderPath;
+
   // NOTE: no requestName() -- a well-known bus name isn't needed (BlueZ finds
   // us by object path), and the system bus denies it without a policy file.
   auto connection = sdbus::createSystemBusConnection();
@@ -1001,8 +1106,13 @@ static void runBleGattServer(UpLift &uplift)
 
   BleCharacteristic txChar(*connection, BLE_TX_CHAR_PATH, BLE_TX_CHAR_UUID, BLE_SERVICE_PATH,
                            {"write", "write-without-response"});
-  txChar.onWrite = [&uplift](const std::vector<uint8_t> &value)
+  txChar.onWrite = [&](const std::vector<uint8_t> &value, const std::string &device)
   {
+    {
+      // Before the command runs, so a move never starts without its owner set.
+      std::lock_guard<std::mutex> lock(commanderMutex);
+      commanderPath = device;
+    }
     std::string cmd(value.begin(), value.end());
     handleBleCommand(uplift, cmd);
   };
@@ -1014,6 +1124,10 @@ static void runBleGattServer(UpLift &uplift)
     std::string s = buildPositionFeedback(uplift);
     return std::vector<uint8_t>(s.begin(), s.end());
   };
+
+  // BlueZ calls StopNotify when the last listening phone disconnects.
+  rxChar.onStopNotify = [&uplift]
+  { uplift.StopPhoneMoves("Phone stopped listening"); };
 
   BleAdvertisement advert(*connection, BLE_ADV_PATH, BLE_LOCAL_NAME, {BLE_SERVICE_UUID});
 
@@ -1050,8 +1164,31 @@ static void runBleGattServer(UpLift &uplift)
   // Movement from the physical GPIO buttons is picked up too, since the
   // positions come from the main loop's cached measurements.
   std::string lastSent;
+  std::string watchedPath;
+  std::unique_ptr<sdbus::IProxy> watchedPhone;
   while (true)
   {
+    // If the phone that started a move is gone, nobody can press Stop on it
+    // any more, so stop for them.
+    if (uplift.PhoneMoveActive())
+    {
+      std::string path;
+      {
+        std::lock_guard<std::mutex> lock(commanderMutex);
+        path = commanderPath;
+      }
+      if (path != watchedPath)
+      {
+        watchedPhone.reset();
+        if (!path.empty())
+          watchedPhone = sdbus::createProxy(*connection, "org.bluez", sdbus::ObjectPath{path});
+        watchedPath = path;
+      }
+      // No path means BlueZ didn't name the sender; StopNotify above still covers it.
+      if (watchedPhone && !isPhoneConnected(*watchedPhone))
+        uplift.StopPhoneMoves("Phone disconnected");
+    }
+
     const std::string current = buildPositionFeedback(uplift);
     // Only remember it as "sent" if a subscriber actually received it, so a
     // phone that subscribes later still gets the current state.
@@ -1078,6 +1215,8 @@ static void bleThreadMain(UpLift &uplift)
   {
     std::cerr << "[BLE] Bluetooth disabled: " << e.what() << std::endl;
   }
+  // Only reached if the Bluetooth server died: the phone can't stop a move now.
+  uplift.StopPhoneMoves("Bluetooth server stopped");
 }
 
 /* ------ main function ------ */
