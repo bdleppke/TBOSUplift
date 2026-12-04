@@ -30,6 +30,7 @@
 // #include "ctre/phoenix6/signals/AbsoluteSensorRangeValue.hpp"
 #include "ctre/phoenix6/TalonFX.hpp"
 #include "UpLiftBase.hpp"
+#include "IdlePark.hpp"
 // #include "Joystick.hpp"
 
 using namespace std;
@@ -118,6 +119,18 @@ private:
     return phoneMove && remaining > arrivedTolerance;
   }
 
+  // Switch each zone's motors off while it is just sitting there (quiet, and no
+  // power used). Main thread only.
+  IdlePark cabIdle;
+  IdlePark tailIdle;
+
+  // Where each follower was last told to go. Only updated when the leader has
+  // really moved, so the follower doesn't chase sensor jitter (that buzzes).
+  // NaN = not set yet.
+  static constexpr double followerDeadband = 0.1; // rotations, ~0.01% of travel
+  double cabFollowerGoal = std::numeric_limits<double>::quiet_NaN();
+  double tailFollowerGoal = std::numeric_limits<double>::quiet_NaN();
+
   static double clampPercent(double p) { return std::max(0.0, std::min(100.0, p)); }
 
   // True once all four motors have been configured and their saved positions
@@ -170,38 +183,80 @@ public:
   //
   // Called every loop tick (not just when a new command arrives) so the
   // sync holds during travel, not only once the leader reaches its target.
+  // Once the zone has arrived and settled, its motors are switched off until
+  // the target changes or the platform slips (see IdlePark.hpp).
   // MAIN THREAD ONLY.
   bool ApplySyncedPositionControl()
   {
+    const bool cabOk = DriveZone("cab", driverCabLeader, passengerCabFollower,
+                                 cabTargetRotations.load(), percentFullScaleCab, cabIdle, cabFollowerGoal);
+    const bool tailOk = DriveZone("tail", driverTailLeader, passengerTailFollower,
+                                  tailTargetRotations.load(), percentFullScaleTail, tailIdle, tailFollowerGoal);
+    return cabOk && tailOk;
+  }
+
+  bool DriveZone(const char *zone, hardware::TalonFX &leader, hardware::TalonFX &follower,
+                 double target, double topOfTravel, IdlePark &idle, double &followerGoal)
+  {
+    const bool readingsOk = leader.GetPosition().GetStatus().IsOK() &&
+                            follower.GetPosition().GetStatus().IsOK();
+    const double measured = leader.GetPosition().GetValueAsDouble();
+
+    // RAISE aims far past the top and the limit switch stops the motor, so
+    // "arrived" means reaching the end of travel (or resting just beyond it).
+    double reachable = target;
+    if (target >= topOfTravel)
+      reachable = std::max(topOfTravel, std::min(measured, target));
+    else if (target <= 0.0)
+      reachable = std::min(0.0, measured);
+
+    const bool motorsOff = idle.Update(IdlePark::Clock::now(), target, reachable,
+                                       measured,
+                                       follower.GetPosition().GetValueAsDouble(), readingsOk);
+    switch (idle.LastEvent())
+    {
+    case IdlePark::Event::Parked:
+      std::cout << "[IDLE] " << zone << " settled, motors off" << std::endl;
+      break;
+    case IdlePark::Event::Slipped:
+      std::cout << "[IDLE] " << zone << " slipped, motors back on" << std::endl;
+      break;
+    case IdlePark::Event::SlippedQuickly:
+      std::cout << "[IDLE] " << zone << " slipped soon after motors off, staying powered until the next move" << std::endl;
+      break;
+    case IdlePark::Event::None:
+      break;
+    }
+
     bool ok = true;
-
-    if (!(driverCabLeader.SetControl(m_mmReq.WithPosition(cabTargetRotations.load() * 1_tr).WithSlot(0))).IsOK())
+    if (motorsOff)
     {
-      std::cout << "Could not set driver cab position: " << std::endl;
-      ok = false;
+      if (!leader.SetControl(controls::NeutralOut{}).IsOK())
+        ok = false;
+      if (!follower.SetControl(controls::NeutralOut{}).IsOK())
+        ok = false;
+      if (!ok)
+        std::cout << "Could not switch off " << zone << " motors" << std::endl;
+      return ok;
     }
-    if (!(driverTailLeader.SetControl(m_mmReq.WithPosition(tailTargetRotations.load() * 1_tr).WithSlot(0))).IsOK())
-    {
-      std::cout << "Could not set driver tail position: " << std::endl;
-      ok = false;
-    }
 
-    // Read the leaders' actual position fresh, after commanding them above,
-    // so the followers are chasing the freshest possible measurement.
-    units::angle::turn_t cabLeaderPos = driverCabLeader.GetPosition().GetValue();
-    units::angle::turn_t tailLeaderPos = driverTailLeader.GetPosition().GetValue();
-
-    if (!(passengerCabFollower.SetControl(m_mmReq.WithPosition(cabLeaderPos).WithSlot(0))).IsOK())
+    if (!leader.SetControl(m_mmReq.WithPosition(target * 1_tr).WithSlot(0)).IsOK())
     {
-      std::cout << "Could not set passenger cab position: " << std::endl;
-      ok = false;
-    }
-    if (!(passengerTailFollower.SetControl(m_mmReq.WithPosition(tailLeaderPos).WithSlot(0))).IsOK())
-    {
-      std::cout << "Could not set passenger tail position: " << std::endl;
+      std::cout << "Could not set driver " << zone << " position" << std::endl;
       ok = false;
     }
 
+    // Read the leader's actual position fresh, after commanding it above, so
+    // the follower is chasing the freshest possible measurement.
+    const double leaderPos = leader.GetPosition().GetValueAsDouble();
+    if (!(std::fabs(leaderPos - followerGoal) <= followerDeadband)) // also true for NaN
+      followerGoal = leaderPos;
+
+    if (!follower.SetControl(m_mmReq.WithPosition(followerGoal * 1_tr).WithSlot(0)).IsOK())
+    {
+      std::cout << "Could not set passenger " << zone << " position" << std::endl;
+      ok = false;
+    }
     return ok;
   }
 
@@ -245,7 +300,7 @@ public:
   // STOP holds the zone where it is right now. Because
   // ApplySyncedPositionControl() re-commands position every tick, "stop" means
   // "set the target to the current position" -- the motors actively hold there
-  // rather than being cut to neutral.
+  // until the platform has settled, and are then switched off (IdlePark).
   void StopCab()
   {
     cabTargetRotations = cabPos.load();
@@ -366,6 +421,9 @@ bool UpLift::TryInitializeDevices()
   slot0.kD = 0.0078125;
   slot0.kV = 0.009375;
   slot0.kS = 0.02; // Approximately 0.25V to get the mechanism moving
+
+  // When switched off, resist being turned by the platform's weight.
+  cfg.MotorOutput.NeutralMode = signals::NeutralModeValue::Brake;
 
   configs::FeedbackConfigs &fdb = cfg.Feedback;
   fdb.SensorToMechanismRatio = 1.0;
