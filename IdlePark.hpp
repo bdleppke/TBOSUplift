@@ -31,6 +31,8 @@ public:
   // here, so keep the motors powered until the next move.
   static constexpr std::chrono::seconds QUICK_SLIP{60};
 
+  static constexpr std::chrono::seconds REPORT_EVERY{10};
+
   enum class Event
   {
     None,
@@ -59,12 +61,15 @@ public:
       parked_ = false;
       stayPowered_ = false;
       settling_ = false;
+      nextReport_ = now + REPORT_EVERY;
     }
 
-    // Without valid readings, don't start parking and don't report a slip.
+    // Without valid readings, don't start parking and don't report a slip. The
+    // settling timer is kept: an occasional bad reading must not keep the
+    // motors on forever, and parking still needs a good reading at the end.
     if (!readingsOk)
     {
-      settling_ = false;
+      why_ = "no valid position reading";
       return parked_;
     }
 
@@ -79,11 +84,17 @@ public:
       return false;
     }
 
-    if (stayPowered_ || !isNear(leader, reachable, ARRIVED) || !isNear(follower, leader, ARRIVED))
+    const bool arrived = isNear(leader, reachable, ARRIVED);
+    const bool level = isNear(follower, leader, ARRIVED);
+    if (stayPowered_ || !arrived || !level)
     {
+      why_ = stayPowered_ ? "it slipped when switched off"
+             : !arrived   ? "driver side is not at the target"
+                          : "passenger side is not level with the driver side";
       settling_ = false;
       return false;
     }
+    why_ = "still moving";
 
     if (!settling_ || !isNear(leader, leaderRef_, STILL) || !isNear(follower, followerRef_, STILL))
     {
@@ -108,6 +119,17 @@ public:
   // What the last Update() did, for logging.
   Event LastEvent() const { return event_; }
 
+  // True every REPORT_EVERY while the motors stay on for the same target, so
+  // the log can say why they are not being switched off.
+  bool ReportDue(Clock::time_point now)
+  {
+    if (parked_ || now < nextReport_)
+      return false;
+    nextReport_ = now + REPORT_EVERY;
+    return true;
+  }
+  const char *WhyPowered() const { return why_; }
+
 private:
   static bool isNear(double a, double b, double tolerance) { return std::fabs(a - b) <= tolerance; }
 
@@ -119,5 +141,7 @@ private:
   double leaderRef_ = 0.0;
   double followerRef_ = 0.0;
   Clock::time_point since_{}; // start of settling, or of being parked
+  Clock::time_point nextReport_{};
+  const char *why_ = "";
   Event event_ = Event::None;
 };

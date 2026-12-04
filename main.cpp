@@ -198,8 +198,10 @@ public:
   bool DriveZone(const char *zone, hardware::TalonFX &leader, hardware::TalonFX &follower,
                  double target, double topOfTravel, IdlePark &idle, double &followerGoal)
   {
-    const bool readingsOk = leader.GetPosition().GetStatus().IsOK() &&
-                            follower.GetPosition().GetStatus().IsOK();
+    // Warnings are fine: the usual one just means the reading is a bit old.
+    const ctre::phoenix::StatusCode leaderStatus = leader.GetPosition().GetStatus();
+    const ctre::phoenix::StatusCode followerStatus = follower.GetPosition().GetStatus();
+    const bool readingsOk = !leaderStatus.IsError() && !followerStatus.IsError();
     const double measured = leader.GetPosition().GetValueAsDouble();
 
     // RAISE aims far past the top and the limit switch stops the motor, so
@@ -210,19 +212,26 @@ public:
     else if (target <= 0.0)
       reachable = std::min(0.0, measured);
 
-    const bool motorsOff = idle.Update(IdlePark::Clock::now(), target, reachable,
-                                       measured,
-                                       follower.GetPosition().GetValueAsDouble(), readingsOk);
+    const double followerMeasured = follower.GetPosition().GetValueAsDouble();
+
+    const IdlePark::Clock::time_point now = IdlePark::Clock::now();
+    const bool motorsOff = idle.Update(now, target, reachable, measured, followerMeasured, readingsOk);
+    if (idle.ReportDue(now))
+    {
+      std::cerr << "[IDLE] " << zone << " motors still on: " << idle.WhyPowered()
+                << " (target " << target << ", driver " << measured << " " << leaderStatus.GetName()
+                << ", passenger " << followerMeasured << " " << followerStatus.GetName() << ")" << std::endl;
+    }
     switch (idle.LastEvent())
     {
     case IdlePark::Event::Parked:
-      std::cout << "[IDLE] " << zone << " settled, motors off" << std::endl;
+      std::cerr << "[IDLE] " << zone << " settled, motors off" << std::endl;
       break;
     case IdlePark::Event::Slipped:
-      std::cout << "[IDLE] " << zone << " slipped, motors back on" << std::endl;
+      std::cerr << "[IDLE] " << zone << " slipped, motors back on" << std::endl;
       break;
     case IdlePark::Event::SlippedQuickly:
-      std::cout << "[IDLE] " << zone << " slipped soon after motors off, staying powered until the next move" << std::endl;
+      std::cerr << "[IDLE] " << zone << " slipped soon after motors off, staying powered until the next move" << std::endl;
       break;
     case IdlePark::Event::None:
       break;
@@ -597,6 +606,8 @@ bool UpLift::TryInitializeDevices()
   tailTargetRotations = driverTailFromFile;
   cabPos = driverCabFromFile;
   tailPos = driverTailFromFile;
+
+  std::cerr << "[IDLE] Motors ready; they switch off when the platform settles" << std::endl;
 
   return true;
 }
