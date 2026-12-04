@@ -30,6 +30,7 @@
 // #include "ctre/phoenix6/signals/AbsoluteSensorRangeValue.hpp"
 #include "ctre/phoenix6/TalonFX.hpp"
 #include "UpLiftBase.hpp"
+#include "IdlePark.hpp"
 // #include "Joystick.hpp"
 
 using namespace std;
@@ -102,6 +103,34 @@ private:
   std::atomic<double> cabPos{0.0};
   std::atomic<double> tailPos{0.0};
 
+  // True from the moment a phone starts a move in that zone until it is
+  // stopped. Used only to stop phone-started moves if the phone goes away.
+  std::atomic<bool> cabPhoneMove{false};
+  std::atomic<bool> tailPhoneMove{false};
+
+  // Closer than this (rotations, ~0.2% of travel) counts as "arrived". Without
+  // it, every disconnect would re-capture the resting position as the new
+  // target and the platform could creep down a little each time.
+  static constexpr double arrivedTolerance = 2.0;
+
+  static constexpr bool isUnfinishedMove(bool phoneMove, double target, double pos)
+  {
+    const double remaining = target > pos ? target - pos : pos - target;
+    return phoneMove && remaining > arrivedTolerance;
+  }
+
+  // Switch each zone's motors off while it is just sitting there (quiet, and no
+  // power used). Main thread only.
+  IdlePark cabIdle;
+  IdlePark tailIdle;
+
+  // Where each follower was last told to go. Only updated when the leader has
+  // really moved, so the follower doesn't chase sensor jitter (that buzzes).
+  // NaN = not set yet.
+  static constexpr double followerDeadband = 0.1; // rotations, ~0.01% of travel
+  double cabFollowerGoal = std::numeric_limits<double>::quiet_NaN();
+  double tailFollowerGoal = std::numeric_limits<double>::quiet_NaN();
+
   static double clampPercent(double p) { return std::max(0.0, std::min(100.0, p)); }
 
   // True once all four motors have been configured and their saved positions
@@ -129,11 +158,13 @@ public:
   void SetCabPercent(double percent)
   {
     cabTargetRotations = clampPercent(percent) * percentFullScaleCab / 100.0;
+    cabPhoneMove = true;
     std::cout << "Processing cab target " << cabTargetRotations.load() << std::endl;
   }
   void SetTailPercent(double percent)
   {
     tailTargetRotations = clampPercent(percent) * percentFullScaleTail / 100.0;
+    tailPhoneMove = true;
     std::cout << "Processing tail target " << tailTargetRotations.load() << std::endl;
   }
   void SetPositionFrom0To100(double cab, double tail)
@@ -152,38 +183,89 @@ public:
   //
   // Called every loop tick (not just when a new command arrives) so the
   // sync holds during travel, not only once the leader reaches its target.
+  // Once the zone has arrived and settled, its motors are switched off until
+  // the target changes or the platform slips (see IdlePark.hpp).
   // MAIN THREAD ONLY.
   bool ApplySyncedPositionControl()
   {
+    const bool cabOk = DriveZone("cab", driverCabLeader, passengerCabFollower,
+                                 cabTargetRotations.load(), percentFullScaleCab, cabIdle, cabFollowerGoal);
+    const bool tailOk = DriveZone("tail", driverTailLeader, passengerTailFollower,
+                                  tailTargetRotations.load(), percentFullScaleTail, tailIdle, tailFollowerGoal);
+    return cabOk && tailOk;
+  }
+
+  bool DriveZone(const char *zone, hardware::TalonFX &leader, hardware::TalonFX &follower,
+                 double target, double topOfTravel, IdlePark &idle, double &followerGoal)
+  {
+    // Warnings are fine: the usual one just means the reading is a bit old.
+    const ctre::phoenix::StatusCode leaderStatus = leader.GetPosition().GetStatus();
+    const ctre::phoenix::StatusCode followerStatus = follower.GetPosition().GetStatus();
+    const bool readingsOk = !leaderStatus.IsError() && !followerStatus.IsError();
+    const double measured = leader.GetPosition().GetValueAsDouble();
+
+    // RAISE aims far past the top and the limit switch stops the motor, so
+    // "arrived" means reaching the end of travel (or resting just beyond it).
+    double reachable = target;
+    if (target >= topOfTravel)
+      reachable = std::max(topOfTravel, std::min(measured, target));
+    else if (target <= 0.0)
+      reachable = std::min(0.0, measured);
+
+    const double followerMeasured = follower.GetPosition().GetValueAsDouble();
+
+    const IdlePark::Clock::time_point now = IdlePark::Clock::now();
+    const bool motorsOff = idle.Update(now, target, reachable, measured, followerMeasured, readingsOk);
+    if (idle.ReportDue(now))
+    {
+      std::cerr << "[IDLE] " << zone << " motors still on: " << idle.WhyPowered()
+                << " (target " << target << ", driver " << measured << " " << leaderStatus.GetName()
+                << ", passenger " << followerMeasured << " " << followerStatus.GetName() << ")" << std::endl;
+    }
+    switch (idle.LastEvent())
+    {
+    case IdlePark::Event::Parked:
+      std::cerr << "[IDLE] " << zone << " settled, motors off" << std::endl;
+      break;
+    case IdlePark::Event::Slipped:
+      std::cerr << "[IDLE] " << zone << " slipped, motors back on" << std::endl;
+      break;
+    case IdlePark::Event::SlippedQuickly:
+      std::cerr << "[IDLE] " << zone << " slipped soon after motors off, staying powered until the next move" << std::endl;
+      break;
+    case IdlePark::Event::None:
+      break;
+    }
+
     bool ok = true;
-
-    if (!(driverCabLeader.SetControl(m_mmReq.WithPosition(cabTargetRotations.load() * 1_tr).WithSlot(0))).IsOK())
+    if (motorsOff)
     {
-      std::cout << "Could not set driver cab position: " << std::endl;
-      ok = false;
+      if (!leader.SetControl(controls::NeutralOut{}).IsOK())
+        ok = false;
+      if (!follower.SetControl(controls::NeutralOut{}).IsOK())
+        ok = false;
+      if (!ok)
+        std::cout << "Could not switch off " << zone << " motors" << std::endl;
+      return ok;
     }
-    if (!(driverTailLeader.SetControl(m_mmReq.WithPosition(tailTargetRotations.load() * 1_tr).WithSlot(0))).IsOK())
-    {
-      std::cout << "Could not set driver tail position: " << std::endl;
-      ok = false;
-    }
 
-    // Read the leaders' actual position fresh, after commanding them above,
-    // so the followers are chasing the freshest possible measurement.
-    units::angle::turn_t cabLeaderPos = driverCabLeader.GetPosition().GetValue();
-    units::angle::turn_t tailLeaderPos = driverTailLeader.GetPosition().GetValue();
-
-    if (!(passengerCabFollower.SetControl(m_mmReq.WithPosition(cabLeaderPos).WithSlot(0))).IsOK())
+    if (!leader.SetControl(m_mmReq.WithPosition(target * 1_tr).WithSlot(0)).IsOK())
     {
-      std::cout << "Could not set passenger cab position: " << std::endl;
-      ok = false;
-    }
-    if (!(passengerTailFollower.SetControl(m_mmReq.WithPosition(tailLeaderPos).WithSlot(0))).IsOK())
-    {
-      std::cout << "Could not set passenger tail position: " << std::endl;
+      std::cout << "Could not set driver " << zone << " position" << std::endl;
       ok = false;
     }
 
+    // Read the leader's actual position fresh, after commanding it above, so
+    // the follower is chasing the freshest possible measurement.
+    const double leaderPos = leader.GetPosition().GetValueAsDouble();
+    if (!(std::fabs(leaderPos - followerGoal) <= followerDeadband)) // also true for NaN
+      followerGoal = leaderPos;
+
+    if (!follower.SetControl(m_mmReq.WithPosition(followerGoal * 1_tr).WithSlot(0)).IsOK())
+    {
+      std::cout << "Could not set passenger " << zone << " position" << std::endl;
+      ok = false;
+    }
     return ok;
   }
 
@@ -203,17 +285,63 @@ public:
   // ---- Zone-level helpers for the BLE command protocol (RAISE/LOWER/STOP/SET) ----
   // Each one only changes its own zone's target; the other zone is untouched.
   // RAISE/LOWER drive into the limit switches, same as the physical buttons.
-  void RaiseCab() { cabTargetRotations = maxliftCab; }
-  void LowerCab() { cabTargetRotations = 0.0; }
-  void RaiseTail() { tailTargetRotations = maxliftTail; }
-  void LowerTail() { tailTargetRotations = 0.0; }
+  void RaiseCab()
+  {
+    cabTargetRotations = maxliftCab;
+    cabPhoneMove = true;
+  }
+  void LowerCab()
+  {
+    cabTargetRotations = 0.0;
+    cabPhoneMove = true;
+  }
+  void RaiseTail()
+  {
+    tailTargetRotations = maxliftTail;
+    tailPhoneMove = true;
+  }
+  void LowerTail()
+  {
+    tailTargetRotations = 0.0;
+    tailPhoneMove = true;
+  }
 
   // STOP holds the zone where it is right now. Because
   // ApplySyncedPositionControl() re-commands position every tick, "stop" means
   // "set the target to the current position" -- the motors actively hold there
-  // rather than being cut to neutral.
-  void StopCab() { cabTargetRotations = cabPos.load(); }
-  void StopTail() { tailTargetRotations = tailPos.load(); }
+  // until the platform has settled, and are then switched off (IdlePark).
+  void StopCab()
+  {
+    cabTargetRotations = cabPos.load();
+    cabPhoneMove = false;
+  }
+  void StopTail()
+  {
+    tailTargetRotations = tailPos.load();
+    tailPhoneMove = false;
+  }
+
+  // ---- Stop if the phone goes away ----
+  // True while a move started from the phone has not reached its target yet.
+  bool CabPhoneMoveActive() { return isUnfinishedMove(cabPhoneMove, cabTargetRotations, cabPos); }
+  bool TailPhoneMoveActive() { return isUnfinishedMove(tailPhoneMove, tailTargetRotations, tailPos); }
+  bool PhoneMoveActive() { return CabPhoneMoveActive() || TailPhoneMoveActive(); }
+
+  // Stops and holds any unfinished phone-started move. Does nothing if the
+  // platform is already at its target. A held physical button still wins: the
+  // main loop rewrites the targets every tick while one is pressed.
+  // Thread-safe: only touches atomics.
+  void StopPhoneMoves(const char *reason)
+  {
+    const bool cab = CabPhoneMoveActive();
+    const bool tail = TailPhoneMoveActive();
+    if (cab)
+      StopCab();
+    if (tail)
+      StopTail();
+    if (cab || tail)
+      std::cerr << "[BLE] " << reason << " -- platform stopped" << std::endl;
+  }
 };
 
 // Function to calculate the closest position
@@ -293,7 +421,7 @@ bool UpLift::TryInitializeDevices()
 
   configs::MotionMagicConfigs &mm = cfg.MotionMagic;
   mm.MotionMagicCruiseVelocity = 85_tps;
-  mm.MotionMagicAcceleration = 120_tr_per_s_sq;
+  mm.MotionMagicAcceleration = 1120_tr_per_s_sq;
   mm.MotionMagicJerk = 0_tr_per_s_cu;
 
   configs::Slot0Configs &slot0 = cfg.Slot0;
@@ -302,6 +430,9 @@ bool UpLift::TryInitializeDevices()
   slot0.kD = 0.0078125;
   slot0.kV = 0.009375;
   slot0.kS = 0.02; // Approximately 0.25V to get the mechanism moving
+
+  // When switched off, resist being turned by the platform's weight.
+  cfg.MotorOutput.NeutralMode = signals::NeutralModeValue::Brake;
 
   configs::FeedbackConfigs &fdb = cfg.Feedback;
   fdb.SensorToMechanismRatio = 1.0;
@@ -475,6 +606,8 @@ bool UpLift::TryInitializeDevices()
   tailTargetRotations = driverTailFromFile;
   cabPos = driverCabFromFile;
   tailPos = driverTailFromFile;
+
+  std::cerr << "[IDLE] Motors ready; they switch off when the platform settles" << std::endl;
 
   return true;
 }
@@ -823,8 +956,15 @@ public:
 
     object_->registerMethod("WriteValue")
         .onInterface("org.bluez.GattCharacteristic1")
-        .implementedAs([this](std::vector<uint8_t> value, std::map<std::string, sdbus::Variant>)
-                       { onWriteValue(value); });
+        .implementedAs([this](std::vector<uint8_t> value, std::map<std::string, sdbus::Variant> options)
+                       {
+                         // BlueZ says which phone sent the write.
+                         std::string device;
+                         auto it = options.find("device");
+                         if (it != options.end() && it->second.containsValueOfType<sdbus::ObjectPath>())
+                           device = it->second.get<sdbus::ObjectPath>();
+                         onWriteValue(value, device);
+                       });
 
     object_->registerMethod("StartNotify")
         .onInterface("org.bluez.GattCharacteristic1")
@@ -834,7 +974,11 @@ public:
     object_->registerMethod("StopNotify")
         .onInterface("org.bluez.GattCharacteristic1")
         .implementedAs([this]()
-                       { notifying_ = false; });
+                       {
+                         notifying_ = false;
+                         if (onStopNotify)
+                           onStopNotify();
+                       });
 
     object_->registerProperty("UUID")
         .onInterface("org.bluez.GattCharacteristic1")
@@ -869,7 +1013,9 @@ public:
     object_->finishRegistration();
   }
 
-  std::function<void(const std::vector<uint8_t> &)> onWrite;
+  // (value, D-Bus path of the phone that wrote it -- empty if unknown)
+  std::function<void(const std::vector<uint8_t> &, const std::string &)> onWrite;
+  std::function<void()> onStopNotify;
   std::function<std::vector<uint8_t>()> onRead;
 
   const std::string &uuid() const { return uuid_; }
@@ -897,7 +1043,7 @@ private:
     std::lock_guard<std::mutex> lock(valueMutex_);
     return lastValue_;
   }
-  void onWriteValue(const std::vector<uint8_t> &value)
+  void onWriteValue(const std::vector<uint8_t> &value, const std::string &device)
   {
     {
       std::lock_guard<std::mutex> lock(valueMutex_);
@@ -907,7 +1053,7 @@ private:
     {
       try
       {
-        onWrite(value);
+        onWrite(value, device);
       }
       catch (const std::exception &e)
       {
@@ -982,8 +1128,36 @@ private:
   std::unique_ptr<sdbus::IObject> object_;
 };
 
+// Asks BlueZ whether a phone is still connected. Any error (device gone, BlueZ
+// restarted, no answer in time) counts as "not connected", so the platform
+// stops when in doubt.
+static bool isPhoneConnected(sdbus::IProxy &device)
+{
+  try
+  {
+    sdbus::Variant connected;
+    device.callMethod("Get")
+        .onInterface("org.freedesktop.DBus.Properties")
+        .withTimeout(std::chrono::seconds(1))
+        .withArguments(std::string("org.bluez.Device1"), std::string("Connected"))
+        .storeResultsTo(connected);
+    return connected.get<bool>();
+  }
+  catch (const sdbus::Error &e)
+  {
+    std::cerr << "[BLE] Could not check the phone connection: " << e.getName() << ": " << e.getMessage() << std::endl;
+    return false;
+  }
+}
+
 static void runBleGattServer(UpLift &uplift)
 {
+  // The phone that sent the latest command. Written by the sdbus event-loop
+  // thread, read by the loop at the bottom of this function. Declared first so
+  // it outlives the Bluetooth objects that use it.
+  std::mutex commanderMutex;
+  std::string commanderPath;
+
   // NOTE: no requestName() -- a well-known bus name isn't needed (BlueZ finds
   // us by object path), and the system bus denies it without a policy file.
   auto connection = sdbus::createSystemBusConnection();
@@ -1001,8 +1175,13 @@ static void runBleGattServer(UpLift &uplift)
 
   BleCharacteristic txChar(*connection, BLE_TX_CHAR_PATH, BLE_TX_CHAR_UUID, BLE_SERVICE_PATH,
                            {"write", "write-without-response"});
-  txChar.onWrite = [&uplift](const std::vector<uint8_t> &value)
+  txChar.onWrite = [&](const std::vector<uint8_t> &value, const std::string &device)
   {
+    {
+      // Before the command runs, so a move never starts without its owner set.
+      std::lock_guard<std::mutex> lock(commanderMutex);
+      commanderPath = device;
+    }
     std::string cmd(value.begin(), value.end());
     handleBleCommand(uplift, cmd);
   };
@@ -1014,6 +1193,10 @@ static void runBleGattServer(UpLift &uplift)
     std::string s = buildPositionFeedback(uplift);
     return std::vector<uint8_t>(s.begin(), s.end());
   };
+
+  // BlueZ calls StopNotify when the last listening phone disconnects.
+  rxChar.onStopNotify = [&uplift]
+  { uplift.StopPhoneMoves("Phone stopped listening"); };
 
   BleAdvertisement advert(*connection, BLE_ADV_PATH, BLE_LOCAL_NAME, {BLE_SERVICE_UUID});
 
@@ -1050,8 +1233,31 @@ static void runBleGattServer(UpLift &uplift)
   // Movement from the physical GPIO buttons is picked up too, since the
   // positions come from the main loop's cached measurements.
   std::string lastSent;
+  std::string watchedPath;
+  std::unique_ptr<sdbus::IProxy> watchedPhone;
   while (true)
   {
+    // If the phone that started a move is gone, nobody can press Stop on it
+    // any more, so stop for them.
+    if (uplift.PhoneMoveActive())
+    {
+      std::string path;
+      {
+        std::lock_guard<std::mutex> lock(commanderMutex);
+        path = commanderPath;
+      }
+      if (path != watchedPath)
+      {
+        watchedPhone.reset();
+        if (!path.empty())
+          watchedPhone = sdbus::createProxy(*connection, "org.bluez", sdbus::ObjectPath{path});
+        watchedPath = path;
+      }
+      // No path means BlueZ didn't name the sender; StopNotify above still covers it.
+      if (watchedPhone && !isPhoneConnected(*watchedPhone))
+        uplift.StopPhoneMoves("Phone disconnected");
+    }
+
     const std::string current = buildPositionFeedback(uplift);
     // Only remember it as "sent" if a subscriber actually received it, so a
     // phone that subscribes later still gets the current state.
@@ -1078,6 +1284,8 @@ static void bleThreadMain(UpLift &uplift)
   {
     std::cerr << "[BLE] Bluetooth disabled: " << e.what() << std::endl;
   }
+  // Only reached if the Bluetooth server died: the phone can't stop a move now.
+  uplift.StopPhoneMoves("Bluetooth server stopped");
 }
 
 /* ------ main function ------ */
