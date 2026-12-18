@@ -1,0 +1,20 @@
+[Unit]
+Description=TBOS UPLIFT controller
+Documentation=file:///opt/uplift/README-image.txt
+After=systemd-networkd.service bluetooth.service tbos-data.service tbos-firstboot.service
+Wants=bluetooth.service tbos-data.service
+ConditionPathExists=/opt/uplift/@BIN@
+
+[Service]
+Type=simple
+EnvironmentFile=-/etc/default/uplift
+WorkingDirectory=/opt/uplift
+ExecStartPre=-/usr/sbin/rfkill unblock bluetooth
+ExecStartPre=-/usr/local/sbin/tbos-wait-can
+ExecStart=/opt/uplift/@BIN@ $UPLIFT_ARGS
+Restart=always
+RestartSec=1
+Nice=-10
+
+[Install]
+WantedBy=multi-user.target

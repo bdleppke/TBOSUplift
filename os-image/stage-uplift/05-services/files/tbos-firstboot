@@ -1,0 +1,26 @@
+#!/bin/sh
+# Runs once, on the first boot after flashing, while the root is still
+# writable (so systemd has saved this board's machine-id). Then it turns on
+# the read-only root (overlayroot, same as raspi-config) and reboots.
+set -eu
+
+READONLY_ROOT=@READONLY_ROOT@
+CMDLINE=/boot/firmware/cmdline.txt
+DONE=/etc/tbos-firstboot-done
+
+if [ "$READONLY_ROOT" = "1" ]; then
+	mount -o remount,rw /boot/firmware
+	if ! grep -q "overlayroot=tmpfs" "$CMDLINE"; then
+		sed -i "s/^/overlayroot=tmpfs /" "$CMDLINE"
+	fi
+	sync
+	mount -o remount,ro /boot/firmware || true
+fi
+
+date -u +%FT%TZ > "$DONE"
+sync
+
+if [ "$READONLY_ROOT" = "1" ]; then
+	echo "tbos-firstboot: read-only root enabled, rebooting"
+	systemctl --no-block reboot
+fi

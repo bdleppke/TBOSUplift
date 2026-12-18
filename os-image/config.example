@@ -1,0 +1,45 @@
+# TBOS UPLIFT image settings. Copy to "config" and edit, then run ./build.sh.
+# Lines here are bash; build.sh adds them to the pi-gen config.
+
+# --- the uplift service: give ONE of these ---------------------------------
+# A checkout of the TBOSUplift repo, e.g. /home/you/TBOSUplift (built inside the image):
+UPLIFT_SRC=""
+# ...or a prebuilt aarch64 executable (built on a 64-bit Trixie Pi against
+# the same phoenix6 version as below):
+UPLIFT_BIN=""
+# Name of the executable the CMake build makes
+export UPLIFT_BIN_NAME="uplift"
+# Extra Debian packages the build or the binary needs, space separated
+export UPLIFT_EXTRA_BUILD_DEPS=""
+export UPLIFT_EXTRA_RUNTIME_DEPS=""
+# 1 = build the OS even without the service (for bring-up tests only)
+export ALLOW_NO_APP="0"
+
+# --- CTRE Phoenix 6 -----------------------------------------------------------
+# Library season from deb.ctr-electronics.com/libs/<year>. The prototype Pi
+# used 2024 (ctr2024.list). Use the season the uplift code was built for.
+export CTR_LIBS_YEAR="2024"
+# Pin an exact version (e.g. 24.3.0); empty = newest in that season
+export PHOENIX6_VERSION=""
+
+# --- board --------------------------------------------------------------------
+export CAN_BITRATE="1M"
+# Size of the BLE-bond partition made on first boot
+export DATA_PART_MIB="256"
+# 1 = read-only root (overlayroot) from the second boot on. 0 = writable root
+export READONLY_ROOT="1"
+
+# --- login (debug UART J10 only; no network, no SSH) ---------------------------
+TARGET_HOSTNAME="tbos-uplift"
+FIRST_USER_NAME="tbos"
+# Leave empty here and pass it on the command line instead:
+#   FIRST_USER_PASS='...' ./build.sh
+FIRST_USER_PASS="${FIRST_USER_PASS:-}"
+
+# --- output --------------------------------------------------------------------
+IMG_NAME="tbos-uplift"
+DEPLOY_COMPRESSION="xz"
+# 1 = build in Docker (needed on non-Debian hosts and on x86 PCs)
+USE_DOCKER="0"
+# pi-gen release to build from (tag on github.com/RPi-Distro/pi-gen)
+PI_GEN_REF="2026-12-15-raspios-trixie-arm64"
