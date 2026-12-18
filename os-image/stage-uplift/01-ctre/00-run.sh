@@ -1,8 +1,8 @@
 #!/bin/bash -e
-# CTRE Phoenix 6 from CTRE's apt repo (same repo the prototype Pi used).
-# CTR_LIBS_YEAR picks the library season: 2024 matches the prototype build.
+# CTRE Phoenix 6 from CTRE's apt repo. CTR_LIBS_YEAR picks the library season:
+# the uplift code needs 2025 or newer (motor config with units).
 
-YEAR="${CTR_LIBS_YEAR:-2024}"
+YEAR="${CTR_LIBS_YEAR:-2025}"
 
 install -d "${ROOTFS_DIR}/usr/share/keyrings"
 curl -fsSL https://deb.ctr-electronics.com/ctr-pubkey.gpg \

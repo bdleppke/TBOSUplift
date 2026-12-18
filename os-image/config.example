@@ -20,10 +20,11 @@ export LEGACY_LIBS="1"
 export ALLOW_NO_APP="0"
 
 # --- CTRE Phoenix 6 -----------------------------------------------------------
-# Library season from deb.ctr-electronics.com/libs/<year>. The prototype Pi
-# used 2024 (ctr2024.list). Use the season the uplift code was built for.
-export CTR_LIBS_YEAR="2024"
-# Pin an exact version (e.g. 24.3.0); empty = newest in that season
+# Library season from deb.ctr-electronics.com/libs/<year>. The uplift code sets
+# its motor config with units (85_tps), which needs 2025 or newer; 2024 fails to
+# compile. The motor firmware must be from the same season (Phoenix Tuner X).
+export CTR_LIBS_YEAR="2025"
+# Pin an exact version (e.g. 25.4.2); empty = newest in that season
 export PHOENIX6_VERSION=""
 
 # --- board --------------------------------------------------------------------

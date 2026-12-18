@@ -14,6 +14,8 @@ prototype Pi, so the recipe helps it along:
 * **pigpio and sdbus-c++ 1.x:** Trixie has no pigpio library and only sdbus-c++ 2.x. With `LEGACY_LIBS="1"`
   (the default) the image builds pigpio v79 and sdbus-c++ 1.6.0 from source, and supplies the
   `Findpigpio.cmake` that CMake asks for. Set it to 0 once the code uses libgpiod and sdbus-c++ 2.x.
+* **Phoenix 6:** the code needs the 2025 season (`CTR_LIBS_YEAR="2025"`, the default). It does not compile with
+  2024. The motor firmware must be from the same season.
 * **Saved positions:** the app saves the platform position in `towerPositions.txt`. If that file is missing it
   takes the current position as 0, even with the platform raised. So `uplift` runs in `/var/lib/uplift`, on the
   partition that survives reboots, and does not start if that partition is missing. A sudden power cut can
@@ -23,8 +25,7 @@ Still to change in the app for the new controller board:
 
 * **Motors:** nothing drives MOTOR_EN (GPIO12) or the watchdog input (GPIO18), so the board keeps the motors off.
 * **GPIO24** was the shutdown button. It is now the power-fail signal, which also shuts the Pi down.
-* **Phoenix 6 version:** `config.example` uses the 2024 season, but `vendordeps/Phoenix6.json` says 25.4.0.
-  Set `CTR_LIBS_YEAR` to the one the code really builds against.
+
 
 ## What's in it
 
@@ -32,7 +33,7 @@ Still to change in the app for the new controller board:
 |---|---|
 | Kernel and boot | CM4 kernel only. The Pi 5 kernel and the kernel headers are removed. `config.txt` has the controller board's settings: `mcp251xfd` on SPI0 with INT on GPIO25, I2C1 at 1 MHz, `gpio-poweroff` on GPIO26, `ant2`, `force_eeprom_read=0`, `disable_poe_fan=1`. The serial console is on the debug UART (J10) |
 | CAN | `can0` comes up at 1 Mbit/s through systemd-networkd, with a 1024-frame TX queue and bus-off auto-restart. Also included: `can-utils` and `iproute2` |
-| Motors | CTRE `phoenix6`, from CTRE's apt repo. The 2024 season matches the prototype Pi |
+| Motors | CTRE `phoenix6`, from CTRE's apt repo. The code needs the 2025 season |
 | BLE | `bluez` and `bluez-firmware`, using the CM4 radio on the U.FL antenna |
 | Wi-Fi | Access point `TBOSWIFI` (WPA2, 2.4 GHz channel 6), made with `hostapd`. The board is `10.42.0.1` and gives out addresses. There is no internet. A firewall blocks everything on Wi-Fi except ping and the ports you open |
 | GPIO and FRAM | `libgpiod3` (libgpiod v2, as `BoardIO.h` uses), the `gpiod` tools, `i2c-tools` and `i2c-dev` |
