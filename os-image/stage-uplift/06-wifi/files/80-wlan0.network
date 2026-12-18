@@ -1,0 +1,17 @@
+# Access point side: fixed address and DHCP for the clients. No gateway or DNS
+# is handed out, so phones keep using mobile data for the internet.
+[Match]
+Name=wlan0
+
+[Network]
+Address=10.42.0.1/24
+DHCPServer=yes
+LinkLocalAddressing=no
+IPv6AcceptRA=no
+
+[DHCPServer]
+PoolOffset=10
+PoolSize=100
+EmitRouter=no
+EmitDNS=no
+EmitNTP=no

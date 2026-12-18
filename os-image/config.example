@@ -12,6 +12,10 @@ export UPLIFT_BIN_NAME="uplift"
 # Extra Debian packages the build or the binary needs, space separated
 export UPLIFT_EXTRA_BUILD_DEPS=""
 export UPLIFT_EXTRA_RUNTIME_DEPS=""
+# 1 = also build the older libraries the code uses, if its CMakeLists.txt asks
+# for them: pigpio v79 and sdbus-c++ 1.6.0 (Trixie has neither). Set 0 once the
+# code is ported to libgpiod and sdbus-c++ 2.x.
+export LEGACY_LIBS="1"
 # 1 = build the OS even without the service (for bring-up tests only)
 export ALLOW_NO_APP="0"
 
@@ -24,12 +28,28 @@ export PHOENIX6_VERSION=""
 
 # --- board --------------------------------------------------------------------
 export CAN_BITRATE="1M"
-# Size of the BLE-bond partition made on first boot
+# Size of the partition for BLE bonds and saved positions, made on first boot
 export DATA_PART_MIB="256"
 # 1 = read-only root (overlayroot) from the second boot on. 0 = writable root
 export READONLY_ROOT="1"
 
-# --- login (debug UART J10 only; no network, no SSH) ---------------------------
+# --- Wi-Fi access point --------------------------------------------------------
+# 1 = the controller makes its own Wi-Fi network (no internet). 0 = Wi-Fi off
+WIFI_AP="1"
+WIFI_SSID="TBOSWIFI"
+# 8-63 characters. Leave empty here and pass it on the command line instead:
+#   FIRST_USER_PASS='...' WIFI_PASS='...' ./build.sh
+WIFI_PASS="${WIFI_PASS:-}"
+WIFI_COUNTRY="US"
+# 2.4 GHz channel. 6 stays clear of the Bluetooth LE advertising channels
+WIFI_CHANNEL="6"
+# 1 = allow SSH over the Wi-Fi: ssh tbos@10.42.0.1
+WIFI_SSH="0"
+# Other TCP ports to open on the Wi-Fi, space separated (all others are blocked).
+# Never open 8888: pigpio lets anyone who reaches it drive the GPIO pins.
+WIFI_OPEN_PORTS=""
+
+# --- login (debug UART J10, and SSH if WIFI_SSH=1) ------------------------------
 TARGET_HOSTNAME="tbos-uplift"
 FIRST_USER_NAME="tbos"
 # Leave empty here and pass it on the command line instead:

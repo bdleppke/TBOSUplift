@@ -13,8 +13,7 @@ display_auto_detect=0
 # Debug UART J10 (GPIO14/15) is the serial console
 enable_uart=1
 
-# Radio: Bluetooth only, on the external U.FL antenna
-dtoverlay=disable-wifi
+# Radio (Bluetooth, and Wi-Fi if WIFI_AP=1) on the external U.FL antenna
 dtparam=ant2
 
 # U5 MCP251863 CAN-FD on SPI0 CE0, 40 MHz crystal, INT on GPIO25 -> can0

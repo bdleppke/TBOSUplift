@@ -1,6 +1,6 @@
 #!/bin/sh
 # tbos-maint status | rw | ro
-#   status  show whether the root is read-only and where the BLE bonds live
+#   status  show whether the root is read-only and where the saved data lives
 #   rw      make the root writable from the next boot (to update uplift)
 #   ro      make it read-only again from the next boot
 # For a one-off change without rebooting twice: sudo overlayroot-chroot
@@ -32,6 +32,10 @@ status)
 		echo "next boot: writable"
 	fi
 	findmnt /var/lib/bluetooth || echo "BLE bonds: NOT on the data partition (lost at reboot)"
+	findmnt /var/lib/uplift || echo "Saved positions: NOT on the data partition (lost at reboot)"
+	if [ -f /etc/hostapd/hostapd.conf ]; then
+		echo "Wi-Fi access point: $(systemctl is-active hostapd.service || true)"
+	fi
 	systemctl --no-pager --lines=0 status uplift.service || true
 	;;
 rw)

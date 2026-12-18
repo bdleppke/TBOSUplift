@@ -12,12 +12,40 @@ if [ -f files/src/CMakeLists.txt ]; then
 	rm -rf "${ROOTFS_DIR}/usr/src/uplift"
 	install -d "${ROOTFS_DIR}/usr/src/uplift"
 	cp -a files/src/. "${ROOTFS_DIR}/usr/src/uplift/"
+	rm -rf "${ROOTFS_DIR}/usr/src/uplift-deps"
+	install -d "${ROOTFS_DIR}/usr/src/uplift-deps"
+	if [ -d files/deps ]; then
+		cp -a files/deps/. "${ROOTFS_DIR}/usr/src/uplift-deps/"
+	fi
 	on_chroot << EOF
 set -e
 apt-mark showmanual | sort > /usr/src/uplift-manual-before
 apt-get install -y --no-install-recommends build-essential cmake pkg-config \
-	libgpiod-dev libsdl2-dev ${UPLIFT_EXTRA_BUILD_DEPS}
-cmake -S /usr/src/uplift -B /usr/src/uplift-build -DCMAKE_BUILD_TYPE=Release
+	libgpiod-dev libsdl2-dev libsystemd-dev ${UPLIFT_EXTRA_BUILD_DEPS}
+
+# Older libraries the code still uses, into /usr/local (see LEGACY_LIBS)
+D=/usr/src/uplift-deps
+if [ -d "\$D/pigpio" ]; then
+	make -C "\$D/pigpio" -j "\$(nproc)" lib
+	install -d /usr/local/lib /usr/local/include
+	install -m 644 "\$D"/pigpio/pigpio.h "\$D"/pigpio/pigpiod_if.h "\$D"/pigpio/pigpiod_if2.h /usr/local/include/
+	for l in libpigpio libpigpiod_if libpigpiod_if2; do
+		install -m 755 "\$D/pigpio/\$l.so.1" /usr/local/lib/
+		ln -sf "\$l.so.1" "/usr/local/lib/\$l.so"
+	done
+fi
+if [ -d "\$D/sdbus-cpp" ]; then
+	cmake -S "\$D/sdbus-cpp" -B "\$D/sdbus-build" -DCMAKE_BUILD_TYPE=Release \
+		-DCMAKE_INSTALL_PREFIX=/usr/local -DCMAKE_INSTALL_LIBDIR=lib -DBUILD_DOC=OFF
+	cmake --build "\$D/sdbus-build" -j "\$(nproc)"
+	cmake --install "\$D/sdbus-build"
+fi
+ldconfig
+
+# pigpio/util holds Findpigpio.cmake, which find_package(pigpio) needs
+export PKG_CONFIG_PATH=/usr/local/lib/pkgconfig
+cmake -S /usr/src/uplift -B /usr/src/uplift-build -DCMAKE_BUILD_TYPE=Release \
+	-DCMAKE_MODULE_PATH="\$D/pigpio/util"
 cmake --build /usr/src/uplift-build -j "\$(nproc)"
 f="\$(find /usr/src/uplift-build -type f -name '${BIN}' -perm -u+x | head -n 1)"
 if [ -z "\$f" ]; then
@@ -27,7 +55,12 @@ fi
 install -m 755 "\$f" /opt/uplift/${BIN}
 # Build tools go back to 'auto' so autoremove takes them out below
 apt-mark showmanual | sort | comm -13 /usr/src/uplift-manual-before - | xargs -r apt-mark auto
-rm -rf /usr/src/uplift /usr/src/uplift-build /usr/src/uplift-manual-before
+rm -rf /usr/src/uplift /usr/src/uplift-build /usr/src/uplift-manual-before "\$D"
+# Keep only the runtime .so files of the libraries built above
+rm -f /usr/local/include/pigpio*.h /usr/local/lib/libpigpiod_if*
+rm -f /usr/local/lib/libpigpio.so /usr/local/lib/libsdbus-c++.so
+rm -rf /usr/local/include/sdbus-c++ /usr/local/lib/cmake /usr/local/lib/pkgconfig
+ldconfig
 EOF
 elif [ -f "files/bin/${BIN}" ]; then
 	install -m 755 "files/bin/${BIN}" "${ROOTFS_DIR}/opt/uplift/${BIN}"

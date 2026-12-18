@@ -17,6 +17,11 @@ if [ "$READONLY_ROOT" = "1" ]; then
 	mount -o remount,ro /boot/firmware || true
 fi
 
+# SSH host keys of this board (only if WIFI_SSH=1 installed the server)
+if [ -x /usr/sbin/sshd ]; then
+	ssh-keygen -A
+fi
+
 date -u +%FT%TZ > "$DONE"
 sync
 

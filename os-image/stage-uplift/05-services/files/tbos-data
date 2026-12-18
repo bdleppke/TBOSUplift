@@ -1,13 +1,15 @@
 #!/bin/sh
-# Mount the small writable partition that holds the BLE bonding keys on
-# /var/lib/bluetooth (README section 4: the only thing Linux writes).
+# Mount the small writable partition, the only thing Linux writes. It holds
+#   bluetooth/  BLE bonding keys              -> /var/lib/bluetooth
+#   uplift/     the app's working directory   -> /var/lib/uplift
+#               (towerPositions.txt: the saved platform positions)
 # On the first boot after flashing it is created after the root partition.
 # The rest of the eMMC stays unused.
 set -eu
 
 LABEL=tbosdata
 SIZE_MIB=@DATA_PART_MIB@
-MNT=/var/lib/bluetooth
+MNT=/var/lib/tbos-data
 
 log() { echo "tbos-data: $*"; }
 
@@ -35,6 +37,12 @@ fi
 # Repairs only what is safe to repair automatically
 e2fsck -p "$dev" || [ $? -lt 4 ]
 mkdir -p "$MNT"
-mount -o sync,noatime,nodev,nosuid,noexec "$dev" "$MNT"
-chmod 700 "$MNT"
+# Not 'sync': uplift rewrites towerPositions.txt 50 times a second. The kernel
+# writes it out every few seconds instead (see tbos-data sysctl).
+mountpoint -q "$MNT" || mount -o noatime,nodev,nosuid,noexec "$dev" "$MNT"
+for d in bluetooth uplift; do
+	mkdir -p "$MNT/$d" "/var/lib/$d"
+	chmod 700 "$MNT/$d"
+	mountpoint -q "/var/lib/$d" || mount --bind "$MNT/$d" "/var/lib/$d"
+done
 log "$dev mounted on $MNT"

@@ -17,4 +17,9 @@ at reboot. To update uplift:
   sudo tbos-maint ro && sudo reboot
 Or for a single change: sudo overlayroot-chroot
 
-BLE bonds live on the small 'tbosdata' partition mounted on /var/lib/bluetooth.
+The small 'tbosdata' partition survives reboots. It holds the BLE bonds
+(/var/lib/bluetooth) and the saved platform positions
+(/var/lib/uplift/towerPositions.txt).
+
+Wi-Fi (if built in): the board is 10.42.0.1. Who is connected:
+  journalctl -u hostapd; networkctl status wlan0

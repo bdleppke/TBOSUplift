@@ -18,6 +18,11 @@ install -m 644 files/tbos-data.service "${UNITS}/tbos-data.service"
 install -m 644 files/tbos-firstboot.service "${UNITS}/tbos-firstboot.service"
 chmod 644 "${UNITS}/uplift.service"
 
+# Write changed data to the eMMC within about 5-10 s (default 30-35 s)
+install -d "${ROOTFS_DIR}/etc/sysctl.d"
+printf 'vm.dirty_expire_centisecs = 500\nvm.dirty_writeback_centisecs = 500\n' \
+	> "${ROOTFS_DIR}/etc/sysctl.d/80-tbos-data.conf"
+
 cat > "${ROOTFS_DIR}/etc/default/uplift" << 'EOF'
 # Extra command-line arguments for /opt/uplift (read by uplift.service)
 UPLIFT_ARGS=""
