@@ -6,7 +6,6 @@
 #include <cmath>
 #include <cstdint>
 #include <ctime>
-#include <fstream>
 #include <functional>
 #include <iomanip>
 #include <iostream>
@@ -19,8 +18,6 @@
 #include <thread>
 #include <vector>
 
-#include <pigpio.h>
-
 // Bluetooth (BLE GATT server via BlueZ / sdbus-c++ 1.x), replacing the old
 // cpprestsdk HTTP listener that served Home Assistant.
 #include <sdbus-c++/sdbus-c++.h>
@@ -31,6 +28,11 @@
 #include "ctre/phoenix6/TalonFX.hpp"
 #include "UpLiftBase.hpp"
 #include "IdlePark.hpp"
+#include "BoardIO.hpp"
+#include "Homing.hpp"
+#include "MotorSupervisor.hpp"
+#include "PositionStore.h"
+#include "RockerGate.hpp"
 // #include "Joystick.hpp"
 
 using namespace std;
@@ -44,6 +46,12 @@ using namespace ctre::phoenix6;
  *     ONLY thread that talks to the Phoenix devices.
  *   - The BLE thread(s) never touch Phoenix. They only write the atomic target
  *     values and read the atomic cached positions below.
+ *   - The power thread (BoardIO::WatchPower) saves the positions when the supply
+ *     is going away. It only touches the snapshot guarded by saveMutex.
+ *
+ * MOTOR POWER
+ *   The board's relays supply the motors. MotorSupervisor decides when they may
+ *   be on and when the platform may move; see NEW-BOARD.md.
  */
 class UpLift : public UpLiftBase
 {
@@ -70,12 +78,7 @@ private:
   hardware::CANcoder cancoder8{8, CANBUS_NAME};
 */
   ctre::phoenix6::controls::MotionMagicVoltage m_mmReq{0_tr};
-  std::ofstream towerPositionsStream;
-
-  const std::string towerPositionsFile = "towerPositions.txt";
-
   bool buttonpressed = false;
-  bool sendbuttoncommand = false;
 
   // "Drive into the limit switch" targets. The physical buttons and the BLE
   // RAISE/LOWER commands command these on purpose so the motors run until the
@@ -83,7 +86,6 @@ private:
   // encoder position to the autoset value).
   double maxliftCab = 2000;  // was 877 and could be up to 897
   double maxliftTail = 2000;
-  int callCount = 0;
 
   // Real travel (rotations) that corresponds to 0-100% in the phone app.
   // The forward limit switches autoset the position to ~1017 turns, so that
@@ -133,16 +135,87 @@ private:
 
   static double clampPercent(double p) { return std::max(0.0, std::min(100.0, p)); }
 
-  // True once all four motors have been configured and their saved positions
-  // restored. Until then (e.g. CAN bus not connected) nothing is commanded and
-  // the position file is left untouched; EnabledPeriodic() retries every
-  // INIT_RETRY_SECONDS. Main thread only.
-  bool devicesReady = false;
-  std::chrono::steady_clock::time_point nextInitAttempt{};
-  static constexpr int INIT_RETRY_SECONDS = 5;
-  bool TryInitializeDevices();
+  // ---- Board, motor power and saved positions (main thread unless noted) ----
+  using SteadyClock = std::chrono::steady_clock;
+  static constexpr int MOTORS = 4;
+  // Order used for every per-motor array below.
+  enum Motor
+  {
+    DRIVER_CAB,
+    PASSENGER_CAB,
+    DRIVER_TAIL,
+    PASSENGER_TAIL
+  };
+  hardware::TalonFX *const motors[MOTORS] = {&driverCabLeader, &passengerCabFollower,
+                                             &driverTailLeader, &passengerTailFollower};
+  static constexpr const char *MOTOR_NAMES[MOTORS] = {"driver cab", "passenger cab", "driver tail", "passenger tail"};
+  static constexpr tbos::Tower MOTOR_TOWERS[MOTORS] = {tbos::CAB_DS, tbos::CAB_PS, tbos::TAIL_DS, tbos::TAIL_PS};
+
+  BoardIO board;
+  BoardIO::Inputs inputs;
+  MotorSupervisor supervisor;
+  RockerGate rockers;
+  RockerGate::Command lastCommand = RockerGate::Command::None;
+  Homing homing;
+  bool homingHeld = false;
+
+  // Last trusted positions. These are restored to the motors whenever they have
+  // been without power. Never updated from a motor that has just restarted.
+  double lastGood[MOTORS] = {0, 0, 0, 0};
+  bool atBottom[MOTORS] = {false, false, false, false};
+  bool atTop[MOTORS] = {false, false, false, false};
+  bool positionKnown = false;  // false = blank memory: home first
+  bool positionApprox = false; // power was cut mid-move; cleared at the limit switches
+  SteadyClock::time_point lastMoved{};
+  SteadyClock::time_point lastTick{};
+  bool firstTick = true;
+  int jumpTicks = 0;
+  int configStep = 0;
+  int settledTicks = 0;
+  bool motorRestarted = false;
+
+  // Phone moves are only accepted in the Ready state.
+  std::atomic<bool> phoneAllowed{false};
+
+  // Saved positions. saveMutex guards everything in this group, because the
+  // power thread saves too.
+  std::mutex saveMutex;
+  tbos::PositionStore store;
+  tbos::PlatformState snapshot;
+  tbos::PlatformState lastSaved;
+  bool snapshotValid = false;
+  bool savingStopped = false; // set by the power thread; its save is the last one
+  bool storageFailed = false;
+  SteadyClock::time_point lastSaveTime{};
+  SteadyClock::time_point saveFailingSince{};
+  bool saveFailing = false;
+
+  std::atomic<bool> powerEvent{false};
+
+  static std::int64_t ToMs(SteadyClock::time_point t)
+  {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(t.time_since_epoch()).count();
+  }
+
+  void LoadPositions();
+  void SavePositions(SteadyClock::time_point now, bool force);
+  void OnPowerLoss(); // power thread
+  configs::TalonFXConfiguration MotorConfig(int motor) const;
+  bool ConfigureNextStep();
+  bool ReadMotors(double dt, double (&position)[MOTORS]);
+  bool MotorsConnected();
+  bool PositionsSettled();
+  void HoldHere();
+  void NeutralAll();
+  void EnterState(MotorSupervisor::State state);
+  void RunHoming(double dt, RockerGate::Command command);
+  void RunReady(RockerGate::Command command);
 
 public:
+  // Claims the board's pins (relays off) and loads the saved positions. False if
+  // the pins can't be claimed: then nothing can be controlled safely.
+  bool OpenBoard();
+
   /* main uplift interface */
   int UpLiftInit() override;
   void UpLiftPeriodic() override;
@@ -154,15 +227,28 @@ public:
   void DisabledInit() override;
   void DisabledPeriodic() override;
 
+  // False while the E-stop is pressed, the motors are starting, the position is
+  // unknown, or there is a fault. STOP is always accepted.
+  bool PhoneMoveAllowed() const
+  {
+    if (!phoneAllowed)
+      std::cerr << "[BLE] Move ignored: the platform is not ready" << std::endl;
+    return phoneAllowed;
+  }
+
   // ---- Per-zone setters (thread-safe: only touch atomics) ----
   void SetCabPercent(double percent)
   {
+    if (!PhoneMoveAllowed())
+      return;
     cabTargetRotations = clampPercent(percent) * percentFullScaleCab / 100.0;
     cabPhoneMove = true;
     std::cout << "Processing cab target " << cabTargetRotations.load() << std::endl;
   }
   void SetTailPercent(double percent)
   {
+    if (!PhoneMoveAllowed())
+      return;
     tailTargetRotations = clampPercent(percent) * percentFullScaleTail / 100.0;
     tailPhoneMove = true;
     std::cout << "Processing tail target " << tailTargetRotations.load() << std::endl;
@@ -287,21 +373,29 @@ public:
   // RAISE/LOWER drive into the limit switches, same as the physical buttons.
   void RaiseCab()
   {
+    if (!PhoneMoveAllowed())
+      return;
     cabTargetRotations = maxliftCab;
     cabPhoneMove = true;
   }
   void LowerCab()
   {
+    if (!PhoneMoveAllowed())
+      return;
     cabTargetRotations = 0.0;
     cabPhoneMove = true;
   }
   void RaiseTail()
   {
+    if (!PhoneMoveAllowed())
+      return;
     tailTargetRotations = maxliftTail;
     tailPhoneMove = true;
   }
   void LowerTail()
   {
+    if (!PhoneMoveAllowed())
+      return;
     tailTargetRotations = 0.0;
     tailPhoneMove = true;
   }
@@ -344,79 +438,131 @@ public:
   }
 };
 
-// Function to calculate the closest position
-double calculateClosestPosition(double encoder1, double encoder2, int teeth1, int teeth2, int maxRotations)
+/* ============================================================================
+ * Saved positions (FRAM on the controller board)
+ * ============================================================================ */
+
+bool UpLift::OpenBoard()
 {
-  double minDifference = std::numeric_limits<double>::max();
-  double closestPosition = 0.0;
-
-  // Iterate through all possible rotations of the 32-tooth gear
-  for (int i = 0; i <= maxRotations; ++i)
+  if (!board.Open())
   {
-    // Calculate the position of the 32-tooth gear
-    double position1 = i - 1 + encoder1;
-
-    // Calculate the corresponding position of the 39-tooth gear
-    double position2 = position1 * teeth1 / teeth2;
-    double fractionalPart = position2 - std::floor(position2);
-
-    // Calculate the difference between the calculated position and the encoder reading
-    double difference = std::abs(fractionalPart - encoder2);
-
-    // If the difference is smaller than the minimum difference found so far, update the closest position
-    if (difference < minDifference)
-    {
-      minDifference = difference;
-      closestPosition = position1;
-    }
+    std::cerr << "[BOARD] " << board.Error() << std::endl;
+    return false;
   }
-
-  return closestPosition;
+  LoadPositions();
+  board.WatchPower([this]
+                   { OnPowerLoss(); });
+  return true;
 }
 
-/**
- * Configures the four motors and restores saved positions.
- * Returns false (instead of aborting the program) if anything fails, e.g. the
- * CAN bus is not connected. Safe to call repeatedly.
- */
-bool UpLift::TryInitializeDevices()
+void UpLift::LoadPositions()
 {
-  /*
-    ctre::phoenix6::configs::CANcoderConfiguration config{};
-    config.MagnetSensor.AbsoluteSensorRange = ctre::phoenix6::signals::AbsoluteSensorRangeValue::Unsigned_0To1;
-    config.MagnetSensor.MagnetOffset = 0.0;
-    cancoder1.GetConfigurator().Apply(config);
+  std::lock_guard<std::mutex> lock(saveMutex);
+  if (!store.open())
+  {
+    std::cerr << "[POS] Cannot open the position memory (I2C)" << std::endl;
+    storageFailed = true;
+    return;
+  }
+  const std::optional<tbos::PlatformState> saved = store.load();
+  if (!saved && store.loadFailed())
+  {
+    std::cerr << "[POS] The position memory (FRAM) does not answer" << std::endl;
+    storageFailed = true;
+    return;
+  }
+  if (!saved || !(saved->flags & tbos::PlatformState::FLAG_VALID))
+  {
+    std::cerr << "[POS] No saved position. Hold DECK DOWN until the platform is fully lowered." << std::endl;
+    return;
+  }
 
-    config.MagnetSensor.MagnetOffset = 0.0;
-    cancoder2.GetConfigurator().Apply(config);
+  snapshot = *saved;
+  lastSaved = *saved;
+  snapshotValid = true;
+  positionKnown = true;
+  positionApprox = (saved->flags & (tbos::PlatformState::FLAG_MOVING | tbos::PlatformState::FLAG_APPROX)) != 0;
+  for (int i = 0; i < MOTORS; ++i)
+  {
+    lastGood[i] = saved->rotor_mrot[MOTOR_TOWERS[i]] / 1000.0;
+    std::cerr << "[POS] Saved " << MOTOR_NAMES[i] << ": " << lastGood[i] << std::endl;
+  }
+  cabPos = lastGood[DRIVER_CAB];
+  tailPos = lastGood[DRIVER_TAIL];
+  if (positionApprox)
+    std::cerr << "[POS] Power was cut during a move, so this may be slightly off. "
+                 "Lower or raise the platform fully to correct it." << std::endl;
+}
 
-    config.MagnetSensor.MagnetOffset = 0.0;
-    cancoder3.GetConfigurator().Apply(config);
+// Records lastGood, and writes it to the FRAM if it changed (at most every 50 ms
+// unless forced).
+void UpLift::SavePositions(SteadyClock::time_point now, bool force)
+{
+  if (!positionKnown)
+    return;
 
-    config.MagnetSensor.MagnetOffset = 0.0;
-    cancoder4.GetConfigurator().Apply(config);
+  tbos::PlatformState next;
+  {
+    std::lock_guard<std::mutex> lock(saveMutex);
+    next = snapshot; // keeps the fields this program doesn't use
+  }
+  for (int i = 0; i < MOTORS; ++i)
+    next.rotor_mrot[MOTOR_TOWERS[i]] = static_cast<std::int32_t>(std::lround(lastGood[i] * 1000.0));
+  const bool moving = now - lastMoved < std::chrono::milliseconds(200);
+  next.flags = tbos::PlatformState::FLAG_VALID | tbos::PlatformState::FLAG_HOMED;
+  if (moving)
+    next.flags |= tbos::PlatformState::FLAG_MOVING;
+  if (positionApprox)
+    next.flags |= tbos::PlatformState::FLAG_APPROX;
 
-    config.MagnetSensor.MagnetOffset =0.0;
-    cancoder5.GetConfigurator().Apply(config);
+  std::lock_guard<std::mutex> lock(saveMutex);
+  if (savingStopped)
+    return; // the power thread has made the final save
+  snapshot = next;
+  snapshotValid = true;
 
-    config.MagnetSensor.MagnetOffset = 0.0;
-    cancoder6.GetConfigurator().Apply(config);
+  bool changed = next.flags != lastSaved.flags;
+  for (int i = 0; i < MOTORS; ++i)
+    changed = changed || std::abs(next.rotor_mrot[i] - lastSaved.rotor_mrot[i]) > 5;
+  if (!changed || (!force && now - lastSaveTime < std::chrono::milliseconds(50)))
+    return;
 
-    config.MagnetSensor.MagnetOffset = 0.0;
-    cancoder7.GetConfigurator().Apply(config);
+  lastSaveTime = now;
+  if (store.save(next))
+  {
+    lastSaved = next;
+    saveFailing = false;
+  }
+  else if (!saveFailing)
+  {
+    saveFailing = true;
+    saveFailingSince = now;
+    std::cerr << "[POS] Could not save the positions, retrying" << std::endl;
+  }
+  else if (now - saveFailingSince > std::chrono::seconds(1))
+    storageFailed = true; // an old position would be restored next time: stop
+}
 
-    config.MagnetSensor.MagnetOffset = 0.0;
-    cancoder8.GetConfigurator().Apply(config);
+// POWER THREAD. About 15 ms left: cut the motors, save, nothing else.
+void UpLift::OnPowerLoss()
+{
+  powerEvent = true; // first, so the control loop can't switch them back on
+  board.SetMotorEnable(false);
+  std::lock_guard<std::mutex> lock(saveMutex);
+  if (savingStopped || !snapshotValid)
+    return;
+  for (int attempt = 0; attempt < 3; ++attempt)
+    if (store.save(snapshot))
+      break;
+  savingStopped = true;
+}
 
-    cancoder1.GetPosition().SetUpdateFrequency(100_Hz);
-    cancoder2.GetPosition().SetUpdateFrequency(100_Hz);
-    cancoder3.GetPosition().SetUpdateFrequency(100_Hz);
-    cancoder4.GetPosition().SetUpdateFrequency(100_Hz);
-    cancoder5.GetPosition().SetUpdateFrequency(100_Hz);
-    cancoder6.GetPosition().SetUpdateFrequency(100_Hz);
-    cancoder7.GetPosition().SetUpdateFrequency(100_Hz);
-    cancoder8.GetPosition().SetUpdateFrequency(100_Hz);
-  */
+/* ============================================================================
+ * Motors
+ * ============================================================================ */
+
+configs::TalonFXConfiguration UpLift::MotorConfig(int motor) const
+{
   configs::TalonFXConfiguration cfg{};
 
   configs::MotionMagicConfigs &mm = cfg.MotionMagic;
@@ -441,283 +587,379 @@ bool UpLift::TryInitializeDevices()
 
   cfg.HardwareLimitSwitch.ForwardLimitEnable = true;
   cfg.HardwareLimitSwitch.ForwardLimitAutosetPositionEnable = true;
-  cfg.HardwareLimitSwitch.ForwardLimitAutosetPositionValue = 1017_tr;
+  cfg.HardwareLimitSwitch.ForwardLimitAutosetPositionValue = motor == PASSENGER_TAIL ? 1054_tr : 1017_tr;
 
   cfg.HardwareLimitSwitch.ReverseLimitEnable = true;
   cfg.HardwareLimitSwitch.ReverseLimitAutosetPositionEnable = true;
   cfg.HardwareLimitSwitch.ReverseLimitAutosetPositionValue = 0_tr;
+  return cfg;
+}
 
-  ctre::phoenix::StatusCode status = ctre::phoenix::StatusCode::StatusCodeNotInitialized;
-  for (int i = 0; i < 5; ++i)
+// One step per loop tick, because each can wait up to 0.1 s for the motor and the
+// watchdog has to be fed in between. Failed steps are repeated; the supervisor
+// gives up after a while. Returns true once all steps are done.
+bool UpLift::ConfigureNextStep()
+{
+  // Each motor: configuration, then position.
+  if (configStep < 2 * MOTORS)
   {
-    status = driverCabLeader.GetConfigurator().Apply(cfg);
-    if (status.IsOK())
-      break;
-  }
-  if (!status.IsOK())
-  {
-    std::cout << "Could not configure device. Error: " << status.GetName() << std::endl;
-    return false;
-  }
-
-  cfg.MotorOutput.Inverted = signals::InvertedValue::Clockwise_Positive;
-  status = ctre::phoenix::StatusCode::StatusCodeNotInitialized;
-  for (int i = 0; i < 5; ++i)
-  {
-    status = passengerCabFollower.GetConfigurator().Apply(cfg);
-    if (status.IsOK())
-      break;
-  }
-  if (!status.IsOK())
-  {
-    std::cout << "Could not configure device. Error: " << status.GetName() << std::endl;
-    return false;
-  }
-
-  cfg.MotorOutput.Inverted = signals::InvertedValue::Clockwise_Positive;
-
-  status = ctre::phoenix::StatusCode::StatusCodeNotInitialized;
-  for (int i = 0; i < 5; ++i)
-  {
-    status = driverTailLeader.GetConfigurator().Apply(cfg);
-    if (status.IsOK())
-      break;
-  }
-  if (!status.IsOK())
-  {
-    std::cout << "Could not configure device. Error: " << status.GetName() << std::endl;
-    return false;
-  }
-
-  cfg.HardwareLimitSwitch.ForwardLimitAutosetPositionValue = 1054_tr;
-  cfg.MotorOutput.Inverted = signals::InvertedValue::Clockwise_Positive;
-  status = ctre::phoenix::StatusCode::StatusCodeNotInitialized;
-  for (int i = 0; i < 5; ++i)
-  {
-    status = passengerTailFollower.GetConfigurator().Apply(cfg);
-    if (status.IsOK())
-      break;
-  }
-  if (!status.IsOK())
-  {
-    std::cout << "Could not configure device. Error: " << status.GetName() << std::endl;
-    return false;
-  }
-
-  gpioInitialise();
-
-  double driverCabFromFile = 0.0;
-  double driverTailFromFile = 0.0;
-  double passengerCabFromFile = 0.0;
-  double passengerTailFromFile = 0.0;
-
-  // Open the file for reading
-  std::ifstream infile(towerPositionsFile);
-  if (infile.is_open())
-  {
-    infile >> driverCabFromFile >> driverTailFromFile >> passengerCabFromFile >> passengerTailFromFile;
-    if (infile.fail())
+    const int motor = configStep / 2;
+    ctre::phoenix::StatusCode status = ctre::phoenix::StatusCode::OK;
+    board.KickWatchdog();
+    if (configStep % 2 == 0)
+      status = motors[motor]->GetConfigurator().Apply(MotorConfig(motor), 0.1_s);
+    else if (positionKnown)
+      status = motors[motor]->SetPosition(lastGood[motor] * 1_tr, 0.1_s);
+    board.KickWatchdog();
+    if (!status.IsOK())
     {
-      std::cerr << "Error reading from file tower Positions File " << std::endl;
-      // Optionally, you can close the file here
-
+      std::cerr << "[CAN] Could not set up the " << MOTOR_NAMES[motor] << " motor: " << status.GetName() << std::endl;
       return false;
     }
-    infile.close();
-  }
-  else
-  {
-    std::cerr << "File not found. Starting with counter at 0.0." << std::endl;
-  }
-
-  std::cout << "Driver Cab File: " << driverCabFromFile << "Actual: " << driverCabLeader.GetPosition().GetValueAsDouble() << std::endl;
-  std::cout << "Driver Tail File: " << driverTailFromFile << "Actual: " << driverTailLeader.GetPosition().GetValueAsDouble() << std::endl;
-  std::cout << "Passenger Cab File: " << passengerCabFromFile << "Actual: " << passengerCabFollower.GetPosition().GetValueAsDouble() << std::endl;
-  std::cout << "Passenger Tail File: " << passengerTailFromFile << "Actual: " << passengerTailFollower.GetPosition().GetValueAsDouble() << std::endl;
-
-  status = ctre::phoenix::StatusCode::StatusCodeNotInitialized;
-  for (int i = 0; i < 5; ++i)
-  {
-    status = driverCabLeader.SetPosition(driverCabFromFile * 1_tr);
-    if (status.IsOK())
-      break;
-  }
-  if (!status.IsOK())
-  {
-    std::cout << "Could not configure device. Error: " << status.GetName() << std::endl;
+    ++configStep;
     return false;
   }
-
-  status = ctre::phoenix::StatusCode::StatusCodeNotInitialized;
-  for (int i = 0; i < 5; ++i)
-  {
-    status = driverTailLeader.SetPosition(driverTailFromFile * 1_tr);
-    if (status.IsOK())
-      break;
-  }
-  if (!status.IsOK())
-  {
-    std::cout << "Could not configure device. Error: " << status.GetName() << std::endl;
-    return false;
-  }
-
-  status = ctre::phoenix::StatusCode::StatusCodeNotInitialized;
-  for (int i = 0; i < 5; ++i)
-  {
-    status = passengerCabFollower.SetPosition(passengerCabFromFile * 1_tr);
-    if (status.IsOK())
-      break;
-  }
-  if (!status.IsOK())
-  {
-    std::cout << "Could not configure device. Error: " << status.GetName() << std::endl;
-    return false;
-  }
-
-  status = ctre::phoenix::StatusCode::StatusCodeNotInitialized;
-  for (int i = 0; i < 5; ++i)
-  {
-    status = passengerTailFollower.SetPosition(passengerTailFromFile * 1_tr);
-    if (status.IsOK())
-      break;
-  }
-  if (!status.IsOK())
-  {
-    std::cout << "Could not configure device. Error: " << status.GetName() << std::endl;
-    return false;
-  }
-
-  // Only truncate the file once everything above has succeeded, so the saved
-  // positions survive any number of failed attempts.
-  if (!towerPositionsStream.is_open())
-  {
-    towerPositionsStream.open(towerPositionsFile, std::ios::trunc);
-  }
-  if (!towerPositionsStream.is_open())
-  {
-    std::cerr << "Unable to open towerPositions file for writing." << std::endl;
-    return false;
-  }
-
-  // ApplySyncedPositionControl() runs every EnabledPeriodic tick starting
-  // right after this, so seed the targets with where we actually are --
-  // otherwise the first tick would command everything toward 0.
-  cabTargetRotations = driverCabFromFile;
-  tailTargetRotations = driverTailFromFile;
-  cabPos = driverCabFromFile;
-  tailPos = driverTailFromFile;
-
-  std::cerr << "[IDLE] Motors ready; they switch off when the platform settles" << std::endl;
-
+  // From here on, any restart is an unexpected one.
+  for (hardware::TalonFX *motor : motors)
+    motor->HasResetOccurred();
   return true;
 }
 
+bool UpLift::MotorsConnected()
+{
+  bool connected = true;
+  for (hardware::TalonFX *motor : motors)
+    connected = motor->IsConnected(0.5_s) && connected;
+  return connected;
+}
+
+// Reads all four positions and limit switches. Returns false, and leaves lastGood
+// alone, if the readings can't be trusted right now.
+bool UpLift::ReadMotors(double dt, double (&position)[MOTORS])
+{
+  bool ok = true;
+  bool jumped = false;
+  for (int i = 0; i < MOTORS; ++i)
+  {
+    auto &signal = motors[i]->GetPosition();
+    position[i] = signal.GetValueAsDouble();
+    ok = ok && !signal.GetStatus().IsError();
+    auto &bottom = motors[i]->GetReverseLimit();
+    auto &top = motors[i]->GetForwardLimit();
+    atBottom[i] = !bottom.GetStatus().IsError() && bottom.GetValue() == signals::ReverseLimitValue::ClosedToGround;
+    atTop[i] = !top.GetStatus().IsError() && top.GetValue() == signals::ForwardLimitValue::ClosedToGround;
+    if (motors[i]->HasResetOccurred())
+    {
+      std::cerr << "[CAN] The " << MOTOR_NAMES[i] << " motor restarted" << std::endl;
+      motorRestarted = true;
+    }
+    // Faster than a motor can turn, and not a limit switch setting the position:
+    // the motor has lost its position.
+    if (positionKnown && std::fabs(position[i] - lastGood[i]) > 20.0 + 100.0 * dt && !atBottom[i] && !atTop[i])
+      jumped = true;
+  }
+  if (motorRestarted || !ok)
+    return false;
+  if (jumped)
+  {
+    // The switch reading can arrive a moment after the new position.
+    if (++jumpTicks >= 5)
+    {
+      std::cerr << "[CAN] A motor position jumped" << std::endl;
+      motorRestarted = true;
+    }
+    return false;
+  }
+  jumpTicks = 0;
+  return true;
+}
+
+// After the saved positions were sent: do the motors report them back?
+bool UpLift::PositionsSettled()
+{
+  bool ok = MotorsConnected();
+  double position[MOTORS];
+  for (int i = 0; i < MOTORS; ++i)
+  {
+    auto &signal = motors[i]->GetPosition();
+    position[i] = signal.GetValueAsDouble();
+    const bool onSwitch = motors[i]->GetReverseLimit().GetValue() == signals::ReverseLimitValue::ClosedToGround ||
+                          motors[i]->GetForwardLimit().GetValue() == signals::ForwardLimitValue::ClosedToGround;
+    ok = ok && !signal.GetStatus().IsError() &&
+         (!positionKnown || onSwitch || std::fabs(position[i] - lastGood[i]) < 1.0);
+  }
+  settledTicks = ok ? settledTicks + 1 : 0;
+  if (settledTicks < 10)
+    return false;
+  for (int i = 0; i < MOTORS; ++i)
+    lastGood[i] = position[i];
+  return true;
+}
+
+void UpLift::NeutralAll()
+{
+  for (hardware::TalonFX *motor : motors)
+    motor->SetControl(controls::NeutralOut{});
+}
+
+// Forget every move and make "here" the target.
+void UpLift::HoldHere()
+{
+  cabPhoneMove = false;
+  tailPhoneMove = false;
+  cabPos = lastGood[DRIVER_CAB];
+  tailPos = lastGood[DRIVER_TAIL];
+  cabTargetRotations = lastGood[DRIVER_CAB];
+  tailTargetRotations = lastGood[DRIVER_TAIL];
+  cabFollowerGoal = std::numeric_limits<double>::quiet_NaN();
+  tailFollowerGoal = std::numeric_limits<double>::quiet_NaN();
+  cabIdle = IdlePark{};
+  tailIdle = IdlePark{};
+  buttonpressed = false;
+}
+
+/* ============================================================================
+ * Control loop
+ * ============================================================================ */
+
+// What to do once on entering a state.
+void UpLift::EnterState(MotorSupervisor::State state)
+{
+  using State = MotorSupervisor::State;
+  std::cerr << "[STATE] " << supervisor.Reason() << std::endl;
+  switch (state)
+  {
+  case State::Configuring:
+    configStep = 0;
+    break;
+  case State::Settling:
+    settledTicks = 0;
+    break;
+  case State::NeedsHoming:
+    homing = Homing{};
+    homingHeld = false;
+    rockers.Reset(); // ignore a rocker that is already held
+    break;
+  case State::Ready:
+    rockers.Reset();
+    HoldHere();
+    phoneAllowed = true;
+    std::cerr << "[IDLE] Motors ready; they switch off when the platform settles" << std::endl;
+    break;
+  default:
+    break;
+  }
+}
+
 /**
- * Runs once at code initialization. Never fails the program: if the motors
- * can't be reached, Bluetooth and the rest of the program keep running and
- * EnabledPeriodic() keeps retrying.
+ * Runs once at code initialization. The motors are set up later, by the loop.
  */
 int UpLift::UpLiftInit()
 {
-  devicesReady = TryInitializeDevices();
-  if (!devicesReady)
-  {
-    std::cout << "[CAN] Motors not reachable (bus disconnected?). Retrying every "
-              << INIT_RETRY_SECONDS << " s; Bluetooth stays up." << std::endl;
-    nextInitAttempt = std::chrono::steady_clock::now() + std::chrono::seconds(INIT_RETRY_SECONDS);
-  }
   return 0;
 }
 
 /**
- * Runs periodically during program execution.
+ * Runs every loop tick: reads the board, decides whether the motors may have
+ * power, and feeds the watchdog.
  */
 void UpLift::UpLiftPeriodic()
 {
+  using State = MotorSupervisor::State;
+  const SteadyClock::time_point now = SteadyClock::now();
+
+  const bool powerEventSeen = powerEvent.exchange(false);
+  BoardIO::Inputs read;
+  const bool readOk = board.Read(read); // if not: no power, E-stop pressed = relays off
+  inputs = readOk ? read : BoardIO::Inputs{};
+
+  const State before = supervisor.Current();
+  MotorSupervisor::Inputs in;
+  in.nowMs = ToMs(now);
+  in.powerOk = inputs.powerOk && !powerEventSeen;
+  in.estopReleased = inputs.estopReleased;
+  in.relayFault = inputs.relayFault;
+  {
+    std::lock_guard<std::mutex> lock(saveMutex);
+    in.storageFailed = storageFailed;
+  }
+  in.positionKnown = positionKnown;
+  in.homingFailed = homing.Failed();
+  in.motorRestarted = motorRestarted;
+  if (in.powerOk && in.estopReleased)
+  {
+    if (before == State::Configuring)
+      in.configured = ConfigureNextStep();
+    else if (before == State::Settling)
+      in.settled = PositionsSettled();
+    else if (supervisor.MayMove())
+      in.motorsConnected = MotorsConnected();
+  }
+
+  const bool couldMove = supervisor.MayMove();
+  const bool changed = supervisor.Update(in);
+  if (couldMove && !supervisor.MayMove())
+  {
+    phoneAllowed = false;
+    // The motors lose power now. If they were turning they coast a little
+    // further than the last reading.
+    if (now - lastMoved < std::chrono::milliseconds(200))
+      positionApprox = true;
+    SavePositions(now, true);
+    HoldHere();
+  }
+  if (!supervisor.RelaysOn())
+    motorRestarted = false;
+
+  if (!board.SetMotorEnable(supervisor.RelaysOn()))
+    std::cerr << "[BOARD] Could not set the motor enable pin" << std::endl;
+  // The power thread may have cut the motors while this tick was deciding.
+  if (powerEvent)
+    board.SetMotorEnable(false);
+  board.KickWatchdog();
+
+  if (before == State::PowerLost && supervisor.Current() != State::PowerLost)
+  {
+    // It was only a dip: saving is allowed again.
+    std::lock_guard<std::mutex> lock(saveMutex);
+    savingStopped = false;
+  }
+  if (changed)
+    EnterState(supervisor.Current());
 }
 
 /**
- * Returns whether upLift should be enabled.
+ * Returns whether the platform may move. The base class only lets the motors run
+ * while this is true.
  */
 bool UpLift::IsEnabled()
 {
+  return supervisor.MayMove();
+}
 
-  return true;
+void UpLift::EnabledInit()
+{
+  lastTick = SteadyClock::now();
+  firstTick = true;
+  jumpTicks = 0;
 }
 
 /**
- * Runs when transitioning from disabled to enabled.
- */
-void UpLift::EnabledInit() {}
-
-/**
- * Runs periodically while enabled.
+ * Runs every loop tick while the platform may move.
  */
 int UpLift::EnabledPeriodic()
 {
-  gpioInitialise(); // as in the original code; harmless if already initialised
+  const SteadyClock::time_point now = SteadyClock::now();
+  const double dt = std::chrono::duration<double>(now - lastTick).count();
+  lastTick = now;
 
-  if (gpioRead(24) == 0) // shutdown
+  double position[MOTORS];
+  if (!ReadMotors(dt, position))
   {
-    system("shutdown now");
-  }
-
-  // Motors not initialized yet (CAN bus disconnected or devices not
-  // responding): don't command anything and don't write the position file
-  // (it would overwrite the saved positions with zeros). Just retry on a timer.
-  if (!devicesReady)
-  {
-    if (std::chrono::steady_clock::now() >= nextInitAttempt)
-    {
-      std::cout << "[CAN] Retrying motor initialization..." << std::endl;
-      devicesReady = TryInitializeDevices();
-      if (devicesReady)
-        std::cout << "[CAN] Motors initialized." << std::endl;
-      else
-        nextInitAttempt = std::chrono::steady_clock::now() + std::chrono::seconds(INIT_RETRY_SECONDS);
-    }
+    // Don't move on readings that can't be trusted. The supervisor takes the
+    // power away if this lasts.
+    NeutralAll();
     return 0;
   }
 
-  if (gpioRead(17) == 0) // all up
+  bool allBottom = true;
+  bool allTop = true;
+  for (int i = 0; i < MOTORS; ++i)
   {
-    cabTargetRotations = maxliftCab;
-    tailTargetRotations = maxliftTail;
-    buttonpressed = true;
+    if (!firstTick && std::fabs(position[i] - lastGood[i]) > 0.05)
+      lastMoved = now;
+    lastGood[i] = position[i];
+    allBottom = allBottom && atBottom[i];
+    allTop = allTop && atTop[i];
   }
-  else if (gpioRead(27) == 0) // all down
+  firstTick = false;
+  if (positionApprox && positionKnown && (allBottom || allTop))
   {
-    cabTargetRotations = 0.0;
-    tailTargetRotations = 0.0;
-    buttonpressed = true;
+    positionApprox = false;
+    std::cerr << "[POS] Corrected at the limit switches" << std::endl;
   }
-  else if (gpioRead(22) == 0) // twist up
+
+  const RockerGate::Command command = rockers.Update(ToMs(now), inputs.rocker);
+  if (positionKnown)
+    RunReady(command);
+  else
+    RunHoming(dt, command);
+
+  SavePositions(now, false);
+  return 0;
+}
+
+// Position unknown: the only thing that works is holding DECK DOWN.
+void UpLift::RunHoming(double dt, RockerGate::Command command)
+{
+  if (homing.Done())
   {
-    cabTargetRotations = 0.0;
-    tailTargetRotations = maxliftTail;
-    buttonpressed = true;
+    // The bottom switches have set all four positions to 0.
+    NeutralAll();
+    for (double position : lastGood)
+      if (std::fabs(position) > 2.0)
+        return; // not reported yet
+    positionKnown = true;
+    positionApprox = false;
+    std::cerr << "[POS] Bottom found, positions set to 0" << std::endl;
+    return;
   }
-  else if (gpioRead(23) == 0) // twist down
+  if (command != RockerGate::Command::DeckDown || homing.Failed())
   {
-    cabTargetRotations = maxliftCab;
-    tailTargetRotations = 0.0;
-    buttonpressed = true;
+    homingHeld = false;
+    NeutralAll();
+    return;
   }
-  else if (buttonpressed == true)
+  if (!homingHeld)
   {
-    // Button just released: hold right here instead of continuing on
-    // toward the old extreme target, and cut power immediately the same
-    // way the original code did.
-    ::cout << "Clearing buttonpressed" << std::endl;
+    homingHeld = true;
+    homing.Start(lastGood);
+    std::cerr << "[POS] Lowering slowly to find the bottom" << std::endl;
+  }
+  homing.Update(std::min(dt, 0.05), lastGood, atBottom);
+  for (int i = 0; i < MOTORS; ++i)
+  {
+    if (homing.Drive(i) && !homing.Failed())
+      motors[i]->SetControl(m_mmReq.WithPosition(homing.Goal(i) * 1_tr).WithSlot(0));
+    else
+      motors[i]->SetControl(controls::NeutralOut{});
+  }
+}
+
+void UpLift::RunReady(RockerGate::Command command)
+{
+  // Publish the latest measurements for the BLE threads (they never touch
+  // the Phoenix API themselves).
+  cabPos = lastGood[DRIVER_CAB];
+  tailPos = lastGood[DRIVER_TAIL];
+
+  using Command = RockerGate::Command;
+  if (command != Command::None && command != Command::Conflict)
+  {
+    if (!buttonpressed)
+      std::cout << "[INPUT] Move from the " << (inputs.fobActive ? "key fob" : "rockers") << std::endl;
+    buttonpressed = true;
+    cabPhoneMove = false;
+    tailPhoneMove = false;
+    // Deck: both ends the same way. Twist up: cab down, tail up.
+    const bool cabUp = command == Command::DeckUp || command == Command::TwistDown;
+    const bool tailUp = command == Command::DeckUp || command == Command::TwistUp;
+    cabTargetRotations = cabUp ? maxliftCab : 0.0;
+    tailTargetRotations = tailUp ? maxliftTail : 0.0;
+  }
+  else if (buttonpressed || command == Command::Conflict)
+  {
+    // Released, or two at once: hold right here instead of continuing on toward
+    // the old target, and cut power immediately.
+    if (command != lastCommand)
+      std::cout << (command == Command::Conflict ? "[INPUT] Two inputs at once: stopped" : "[INPUT] Released")
+                << std::endl;
     buttonpressed = false;
-
-    cabTargetRotations = driverCabLeader.GetPosition().GetValueAsDouble();
-    tailTargetRotations = driverTailLeader.GetPosition().GetValueAsDouble();
-
-    driverCabLeader.SetControl(controls::NeutralOut{});
-    driverTailLeader.SetControl(controls::NeutralOut{});
-    passengerCabFollower.SetControl(controls::NeutralOut{});
-    passengerTailFollower.SetControl(controls::NeutralOut{});
+    cabPhoneMove = false;
+    tailPhoneMove = false;
+    cabTargetRotations = lastGood[DRIVER_CAB];
+    tailTargetRotations = lastGood[DRIVER_TAIL];
+    NeutralAll();
   }
 
   // Every tick -- while a button/BLE move is in progress AND while holding
@@ -725,93 +967,20 @@ int UpLift::EnabledPeriodic()
   // toward the leaders' actual current position. This is what keeps
   // driver/passenger level with each other through the whole move rather
   // than only once the (slower) side finally catches up.
-  bool controlOk = ApplySyncedPositionControl();
-
-  ctre::phoenix::StatusCode dcstatus = driverCabLeader.GetPosition().GetStatus();
-  ctre::phoenix::StatusCode dtstatus = driverTailLeader.GetPosition().GetStatus();
-  ctre::phoenix::StatusCode pcstatus = passengerCabFollower.GetPosition().GetStatus();
-  ctre::phoenix::StatusCode ptstatus = passengerTailFollower.GetPosition().GetStatus();
-
-  const double dcPos = driverCabLeader.GetPosition().GetValueAsDouble();
-  const double dtPos = driverTailLeader.GetPosition().GetValueAsDouble();
-  const double pcPos = passengerCabFollower.GetPosition().GetValueAsDouble();
-  const double ptPos = passengerTailFollower.GetPosition().GetValueAsDouble();
-
-  // Publish the latest measurements for the BLE threads (they never touch
-  // the Phoenix API themselves).
-  cabPos = dcPos;
-  tailPos = dtPos;
-
-  towerPositionsStream.seekp(0);
-  towerPositionsStream << std::fixed << std::setprecision(10)
-                       << dcPos << " "
-                       << dtPos << " "
-                       << pcPos << " "
-                       << ptPos;
-  towerPositionsStream.flush();
-  if (towerPositionsStream.fail())
-  {
-    std::cerr << "Error writing to file: " << std::endl;
-    // Optionally, you can close the file here
-    towerPositionsStream.close();
-    return 1;
-  }
-
-  if (!controlOk || !dcstatus.IsOK() || !dtstatus.IsOK() || !pcstatus.IsOK() || !ptstatus.IsOK())
-  {
-
-    // std::cout << "Everything is not all good. Shutting down" << pcstatus.GetName() << dcstatus.GetName() << dtstatus.GetName() << ptstatus.GetName() << std::endl;
-    // return 1;
-  }
-
-  return 0;
-
-  /*
-    callCount++;
-    if (callCount == 50)
-    {
-
-      // Gear teeth
-      int teeth1 = 32;
-      int teeth2 = 39;
-
-      // Maximum number of rotations to consider
-      int maxRotations = 38;
-      // Get the current absolute position from the CANCoder
-      double encoder5 = -(cancoder5.GetAbsolutePosition().GetValueAsDouble() - 0.744629);
-
-      // Get the current absolute position from the CANCoder
-      double encoder6 = -(cancoder6.GetAbsolutePosition().GetValueAsDouble() - 0.327148);
-
-      // Calculate the closest position for the 32-tooth gear
-      double crtPosition = -9.0 * calculateClosestPosition(encoder5, encoder6, teeth1, teeth2, maxRotations);
-      double position = driverTailLeader.GetPosition().GetValueAsDouble();
-
-      // Print the encoder position
-      std::cout << "Cancoder5:" << encoder5 << "Cancoder6:" << encoder6 << "Encoder position: " << position << " CRT position" << crtPosition << std::endl;
-
-      callCount = 0;
-
-    }
-    */
+  lastCommand = command;
+  ApplySyncedPositionControl();
 }
 
 /**
- * Runs when transitioning from enabled to disabled,
- * including after  startup.
+ * Runs when transitioning from enabled to disabled. The relays are opening; this
+ * covers a motor that still has power.
  */
-void UpLift::DisabledInit() {}
-
-/**
- * Runs periodically while disabled.
- */
-void UpLift::DisabledPeriodic()
+void UpLift::DisabledInit()
 {
-  driverCabLeader.SetControl(controls::NeutralOut{});
-  driverTailLeader.SetControl(controls::NeutralOut{});
-  passengerCabFollower.SetControl(controls::NeutralOut{});
-  passengerTailFollower.SetControl(controls::NeutralOut{});
+  NeutralAll();
 }
+
+void UpLift::DisabledPeriodic() {}
 
 /* ============================================================================
  * Bluetooth (BLE GATT server) -- replaces the old cpprestsdk HTTP listener.
@@ -1292,25 +1461,13 @@ static void bleThreadMain(UpLift &uplift)
 
 int main()
 {
-
-  if (gpioInitialise() < 0)
-    std::cerr << "[GPIO] gpioInitialise() failed in main()" << std::endl;
-  gpioSetMode(22, PI_INPUT);
-  gpioSetMode(23, PI_INPUT);
-  gpioSetPullUpDown(22, PI_PUD_UP);
-  gpioSetPullUpDown(23, PI_PUD_UP);
-
-  gpioSetMode(17, PI_INPUT);
-  gpioSetMode(27, PI_INPUT);
-  gpioSetPullUpDown(17, PI_PUD_UP);
-  gpioSetPullUpDown(27, PI_PUD_UP);
-
-  gpioSetMode(24, PI_INPUT);
-  gpioSetPullUpDown(24, PI_PUD_UP);
-
   /* create and run uplift */
   UpLift uplift{};
   // uplift.SetLoopTime(20_ms); // optionally change loop time for periodic calls
+  // (the board's watchdog opens the motor relays if the loop takes over ~0.1 s)
+
+  if (!uplift.OpenBoard())
+    return 1; // the service restarts it; the relays stay off
 
   // Bluetooth (BLE GATT server) replaces the old HTTP listener as the
   // interface for the phone app. Runs on its own thread since uplift.Run()
