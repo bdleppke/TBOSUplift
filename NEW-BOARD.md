@@ -16,6 +16,8 @@ disconnected from the platform.
 | GPIO24 | shutdown button | power-fail warning: save, don't shut down |
 | E-stop | not seen by the program | stops and forgets every move; the motors are set up again after release |
 | Two rocker inputs at once | one wins | stop until everything is released |
+| Idle | stays on | sleeps (see below) |
+| Status | none | rocker backlights, board LEDs, buzzer |
 | Rocker held at start-up | moves | ignored until released |
 
 The phone app's commands, the motor tuning, the limit-switch settings and the motor CAN IDs (driver cab 0,
@@ -50,6 +52,36 @@ Homing keeps the platform only as level as it was when it started. Level it firs
 The motors are cut and the position saved when the cab switch opens. The motors can coast a little after that,
 so the log then says the position may be slightly off. Lowering or raising fully corrects it.
 
+## Sleep
+
+With the cab switch on, the controller goes to sleep (about 0.35 mA) after **30 minutes** with no rocker,
+fob or phone command, or after the **E-stop has been held for 10 minutes**. It never sleeps while moving.
+First it beeps (short, short, long) and the rocker lights blip for 5 s: press a rocker or send a phone command
+then and it stays awake. Then it saves the positions and shuts down, and the board turns its own power off.
+
+**To wake it:** press a rocker, or release the E-stop. It takes about 15 s to boot, and the waking press
+never moves the platform. The phone and the fob can't wake it. Switching the cab switch off and on also
+starts it.
+
+The times are fixed in `StatusOutputs.hpp` for now (`IDLE_MS`, `ESTOP_MS`; 0 = never). Setting them from the
+phone needs a change in the phone app.
+
+## Status light (rocker backlights)
+
+| Light | Meaning |
+|---|---|
+| Off | Asleep, cab switch off, booting, or setting up the motors (a few seconds after start-up or E-stop release) |
+| Steady | Ready |
+| Slow blink (1 Hz) | Moving, **or** position unknown: hold DECK DOWN to home |
+| Fast blink (4 Hz) | E-stop pressed |
+| Double flash every 2 s | Fault: a motor missing or not answering (it keeps retrying), relay fault, or position memory fault. The log says which |
+| Short blip every second | Going to sleep in 5 s |
+
+Board LEDs inside the box: RUN blinks while the program runs; CAN is on while all four motors answer; BLE is
+on while a phone is listening; FAULT blinks with the E-stop and is on for a fault.
+
+Buzzer: one beep when the E-stop is pressed, two chirps when it is released, short-short-long before sleep.
+
 ## Build
 
 Needs Phoenix 6 (2025 season), sdbus-c++ 1.x and `libgpiod-dev` 2.x. The build also compiles
@@ -72,11 +104,13 @@ Motors NOT connected to the platform. Watch the log with `journalctl -u uplift -
 6. Hold a rocker while releasing the E-stop: nothing moves.
 7. `sudo pkill -STOP uplift` mid-move: the relays open within about 0.2 s. (`sudo pkill -CONT uplift` after.)
 8. Switch the cab switch off and on, still and mid-move: the positions come back.
-9. Unplug one motor's CAN, then its power: everything stops.
+9. Lights and buzzer: check each pattern in the table above, and that the buzzer can be heard from the cab.
+10. Sleep: set `IDLE_MS` to 1 minute for the test. It beeps, sleeps, and wakes with a rocker press without
+    moving. Also check the board's sleep current (target < 0.5 mA).
+11. Unplug one motor's CAN, then its power: everything stops, and the light shows a fault.
 
 ## Not done yet
 
-* Sleep after 30 min idle (10 min with the E-stop pressed)
-* Status lights, rocker backlights and buzzer. The log is the only status for now
+* Setting the sleep times from the phone
 * Telling the phone app about the E-stop, faults and homing; the 300 ms phone keep-alive; Bluetooth bonding.
   These need changes in the phone app too

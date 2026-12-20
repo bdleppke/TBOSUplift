@@ -18,6 +18,7 @@ public:
   enum class State
   {
     PowerLost,   // supply going away: relays off, positions already saved
+    Sleeping,    // shutting down to sleep: relays off for good
     EStop,       // E-stop pressed: relays off in hardware and here
     Fault,       // needs a person: press and release the E-stop to retry
     RelaysOff,   // waiting before (re)trying
@@ -41,6 +42,7 @@ public:
     bool motorRestarted = false;   // one lost its position on its own
     bool homingFailed = false;     // ran past full travel with no limit switch
     bool positionKnown = false;
+    bool sleep = false;            // going to sleep now
   };
 
   static constexpr std::int64_t POWER_GOOD_MS = 2000;   // steady this long after a dip
@@ -59,6 +61,8 @@ public:
   }
   constexpr bool MayMove() const { return state_ == State::Ready || state_ == State::NeedsHoming; }
   constexpr const char *Reason() const { return reason_; }
+  // Waiting to retry after a failed start: a motor is missing or not answering.
+  constexpr bool Retrying() const { return state_ == State::RelaysOff && wait_ == RETRY_MS; }
 
   // Call every loop tick. Returns true if the state changed.
   constexpr bool Update(const Inputs &in)
@@ -66,11 +70,19 @@ public:
     const State before = state_;
     const std::int64_t now = in.nowMs;
 
+    if (state_ == State::Sleeping)
+      return false;
+
     if (!in.powerOk)
     {
       goodSince_ = -1;
       Go(State::PowerLost, now, "power is going away");
       return state_ != before;
+    }
+    if (in.sleep)
+    {
+      Go(State::Sleeping, now, "going to sleep");
+      return true;
     }
     if (state_ == State::PowerLost)
     {
@@ -147,6 +159,7 @@ public:
       break;
     case State::Fault:
     case State::PowerLost:
+    case State::Sleeping:
       break;
     }
     return state_ != before;

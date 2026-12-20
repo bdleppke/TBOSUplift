@@ -3,6 +3,7 @@
 #include "../Homing.hpp"
 #include "../MotorSupervisor.hpp"
 #include "../RockerGate.hpp"
+#include "../StatusOutputs.hpp"
 
 using State = MotorSupervisor::State;
 using Command = RockerGate::Command;
@@ -436,4 +437,145 @@ constexpr bool MissingSwitchGivesUp()
   return p.Run(120) && p.homing.Failed();
 }
 static_assert(MissingSwitchGivesUp());
+
+// ---- Sleep -----------------------------------------------------------------------
+
+constexpr bool SleepCanBeEntered()
+{
+  Rig r = ReadyRig();
+  r.in.sleep = true;
+  r.Run(TICK);
+  if (!r.Is(State::Sleeping) || r.sup.RelaysOn() || r.sup.MayMove())
+    return false;
+  r.in.sleep = false; // final: nothing brings it back but a reboot
+  r.in.storageFailed = true;
+  r.in.estopReleased = false;
+  r.Run(2000);
+  r.in.storageFailed = false;
+  r.in.estopReleased = true;
+  r.Run(20000);
+  return r.Is(State::Sleeping) && !r.sup.RelaysOn();
+}
+static_assert(SleepCanBeEntered());
+
+constexpr std::int64_t MIN = SleepTimer::MINUTE;
+
+constexpr bool SleepsAfterIdleWithWarning()
+{
+  SleepTimer t;
+  using R = SleepTimer::Result;
+  t.Update(0, false, false, false);
+  if (t.Update(30 * MIN - 1000, false, false, false) != R::Awake)
+    return false;
+  if (t.Update(30 * MIN, false, false, false) != R::Warning)
+    return false;
+  if (t.Update(30 * MIN + 4000, false, false, false) != R::Warning)
+    return false;
+  if (t.Update(30 * MIN + 5000, false, false, false) != R::Sleep)
+    return false;
+  t.Activity(30 * MIN + 6000); // too late
+  return t.Update(30 * MIN + 7000, false, false, false) == R::Sleep;
+}
+static_assert(SleepsAfterIdleWithWarning());
+
+constexpr bool ActivityDuringWarningCancels()
+{
+  SleepTimer t;
+  using R = SleepTimer::Result;
+  t.Update(0, false, false, false);
+  t.Update(30 * MIN + 2000, false, false, false);
+  t.Activity(30 * MIN + 3000);
+  return t.Update(30 * MIN + 9000, false, false, false) == R::Awake &&
+         t.Update(60 * MIN + 2999, false, false, false) == R::Awake &&
+         t.Update(60 * MIN + 3000, false, false, false) == R::Warning;
+}
+static_assert(ActivityDuringWarningCancels());
+
+constexpr bool NeverSleepsWhileMovingOrLosingPower()
+{
+  SleepTimer t;
+  for (std::int64_t ms = 0; ms < 120 * MIN; ms += 1000)
+    if (t.Update(ms, false, true, false) != SleepTimer::Result::Awake)
+      return false;
+  SleepTimer p;
+  for (std::int64_t ms = 0; ms < 120 * MIN; ms += 1000)
+    if (p.Update(ms, true, false, true) != SleepTimer::Result::Awake)
+      return false;
+  return true;
+}
+static_assert(NeverSleepsWhileMovingOrLosingPower());
+
+constexpr bool LongEStopSleepsSooner()
+{
+  SleepTimer t;
+  using R = SleepTimer::Result;
+  t.Update(0, false, false, false);
+  t.Activity(1000); // E-stop pressed
+  t.Update(1000, true, false, false);
+  if (t.Update(1000 + 10 * MIN - 1000, true, false, false) != R::Awake)
+    return false;
+  // released just before: the 10 minutes start again
+  t.Update(1000 + 10 * MIN - 500, false, false, false);
+  return t.Update(1000 + 10 * MIN + 100, true, false, false) == R::Awake &&
+         t.Update(1000 + 20 * MIN + 99, true, false, false) == R::Awake &&
+         t.Update(1000 + 20 * MIN + 100, true, false, false) == R::Warning;
+}
+static_assert(LongEStopSleepsSooner());
+
+constexpr bool ZeroMeansNever()
+{
+  SleepTimer t(0, 0);
+  for (std::int64_t ms = 0; ms < 600 * MIN; ms += 10000)
+    if (t.Update(ms, true, false, false) != SleepTimer::Result::Awake)
+      return false;
+  return true;
+}
+static_assert(ZeroMeansNever());
+
+// ---- Lights and buzzer -------------------------------------------------------------
+
+constexpr int OnMs(StatusShow show, std::int64_t from, std::int64_t to)
+{
+  int on = 0;
+  for (std::int64_t t = from; t < to; ++t)
+    on += StatusLightOn(show, t);
+  return on;
+}
+constexpr int Flashes(StatusShow show, std::int64_t from, std::int64_t to)
+{
+  int n = 0;
+  for (std::int64_t t = from; t < to; ++t)
+    n += StatusLightOn(show, t) && !StatusLightOn(show, t - 1);
+  return n;
+}
+static_assert(OnMs(StatusShow::Ready, 1000, 3000) == 2000);
+static_assert(OnMs(StatusShow::Off, 1000, 3000) == 0);
+static_assert(Flashes(StatusShow::Moving, 10000, 12000) == 2);
+static_assert(Flashes(StatusShow::EStop, 10000, 12000) == 8);
+static_assert(Flashes(StatusShow::Fault, 10000, 12000) == 2);
+static_assert(Flashes(StatusShow::GoingToSleep, 10000, 12000) == 2 && OnMs(StatusShow::GoingToSleep, 10000, 12000) < 300);
+
+constexpr bool BuzzerPlaysAndStops()
+{
+  Buzzer b;
+  if (b.On(0))
+    return false;
+  b.Play(Buzzer::SLEEP, 1000);
+  int on = 0, starts = 0;
+  bool last = false;
+  for (std::int64_t t = 1000; t < 4000; ++t)
+  {
+    const bool now = b.On(t);
+    on += now;
+    starts += now && !last;
+    last = now;
+  }
+  if (on != 800 || starts != 3)
+    return false;
+  b.Play(Buzzer::ESTOP_PRESSED, 5000);
+  b.Stop();
+  return !b.On(5001);
+}
+static_assert(BuzzerPlaysAndStops());
+static_assert(SleepTimer::WARNING_MS > 150 + 100 + 150 + 100 + 500); // beep ends before the shutdown
 } // namespace

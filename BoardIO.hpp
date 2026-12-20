@@ -43,6 +43,24 @@ public:
   // Call ONLY from the motor control loop, so a hung loop cuts the motors.
   bool KickWatchdog();
 
+  // Status light (rocker backlights), board LEDs and buzzer. true = on.
+  struct Status
+  {
+    bool rockerLight = false;
+    bool run = false;
+    bool can = false;
+    bool ble = false;
+    bool fault = false;
+    bool buzzer = false;
+    bool operator==(const Status &o) const
+    {
+      return rockerLight == o.rockerLight && run == o.run && can == o.can && ble == o.ble && fault == o.fault &&
+             buzzer == o.buzzer;
+    }
+  };
+  // Only writes when something changed.
+  bool SetStatus(const Status &status);
+
   // Calls onPowerLoss from its own thread the moment the cab switch opens or the
   // supply drops below 9 V. There are only ~15 ms left then.
   void WatchPower(std::function<void()> onPowerLoss);
@@ -54,6 +72,9 @@ private:
   gpiod_line_request *inputs_ = nullptr;
   gpiod_line_request *power_ = nullptr;
   gpiod_line_request *outputs_ = nullptr;
+  gpiod_line_request *leds_ = nullptr;
+  Status status_;
+  bool statusWritten_ = false;
   std::mutex outputMutex_;
   std::atomic<bool> stop_{false};
   std::thread powerThread_;

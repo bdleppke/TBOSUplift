@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <ctime>
 #include <functional>
 #include <iomanip>
@@ -33,6 +34,7 @@
 #include "MotorSupervisor.hpp"
 #include "PositionStore.h"
 #include "RockerGate.hpp"
+#include "StatusOutputs.hpp"
 // #include "Joystick.hpp"
 
 using namespace std;
@@ -155,6 +157,13 @@ private:
   BoardIO::Inputs inputs;
   MotorSupervisor supervisor;
   RockerGate rockers;
+  Buzzer buzzer;
+  SleepTimer sleepTimer;
+  SleepTimer::Result sleepState = SleepTimer::Result::Awake;
+  bool canOk = false;
+  std::int64_t phoneCommandsSeen = 0;
+  std::atomic<std::int64_t> phoneCommands{0};
+  std::atomic<bool> phoneListening{false};
   RockerGate::Command lastCommand = RockerGate::Command::None;
   Homing homing;
   bool homingHeld = false;
@@ -210,6 +219,9 @@ private:
   void EnterState(MotorSupervisor::State state);
   void RunHoming(double dt, RockerGate::Command command);
   void RunReady(RockerGate::Command command);
+  void UpdateSleep(SteadyClock::time_point now);
+  void UpdateStatusOutputs(std::int64_t nowMs);
+  void PowerOff();
 
 public:
   // Claims the board's pins (relays off) and loads the saved positions. False if
@@ -226,6 +238,10 @@ public:
 
   void DisabledInit() override;
   void DisabledPeriodic() override;
+
+  // BLE threads: a command arrived / a phone started or stopped listening.
+  void NotePhoneCommand() { ++phoneCommands; }
+  void SetPhoneListening(bool listening) { phoneListening = listening; }
 
   // False while the E-stop is pressed, the motors are starting, the position is
   // unknown, or there is a fault. STOP is always accepted.
@@ -740,6 +756,10 @@ void UpLift::EnterState(MotorSupervisor::State state)
     homingHeld = false;
     rockers.Reset(); // ignore a rocker that is already held
     break;
+  case State::Sleeping:
+    SavePositions(SteadyClock::now(), true);
+    PowerOff();
+    break;
   case State::Ready:
     rockers.Reset();
     HoldHere();
@@ -786,14 +806,17 @@ void UpLift::UpLiftPeriodic()
   in.positionKnown = positionKnown;
   in.homingFailed = homing.Failed();
   in.motorRestarted = motorRestarted;
-  if (in.powerOk && in.estopReleased)
+  UpdateSleep(now);
+  in.sleep = sleepState == SleepTimer::Result::Sleep;
+  canOk = false;
+  if (in.powerOk && in.estopReleased && !in.sleep)
   {
     if (before == State::Configuring)
       in.configured = ConfigureNextStep();
     else if (before == State::Settling)
       in.settled = PositionsSettled();
     else if (supervisor.MayMove())
-      in.motorsConnected = MotorsConnected();
+      canOk = in.motorsConnected = MotorsConnected();
   }
 
   const bool couldMove = supervisor.MayMove();
@@ -825,7 +848,97 @@ void UpLift::UpLiftPeriodic()
     savingStopped = false;
   }
   if (changed)
+  {
+    // E-stop beeps. Someone is at the truck either way.
+    if (supervisor.Current() == State::EStop)
+    {
+      buzzer.Play(Buzzer::ESTOP_PRESSED, in.nowMs);
+      sleepTimer.Activity(in.nowMs);
+    }
+    else if (before == State::EStop && supervisor.Current() == State::RelaysOff)
+    {
+      buzzer.Play(Buzzer::ESTOP_RELEASED, in.nowMs);
+      sleepTimer.Activity(in.nowMs);
+    }
     EnterState(supervisor.Current());
+  }
+  UpdateStatusOutputs(in.nowMs);
+}
+
+// Sleep after IDLE minutes with no command, or a long E-stop. The board's wake
+// latch then turns the power off; a rocker press or E-stop release wakes it.
+void UpLift::UpdateSleep(SteadyClock::time_point now)
+{
+  const std::int64_t nowMs = ToMs(now);
+  const std::int64_t commands = phoneCommands;
+  bool active = commands != phoneCommandsSeen;
+  phoneCommandsSeen = commands;
+  for (bool pressed : inputs.rocker)
+    active = active || pressed; // the fob presses these too
+  if (active)
+    sleepTimer.Activity(nowMs);
+
+  const bool moving = supervisor.MayMove() && now - lastMoved < std::chrono::milliseconds(300);
+  const SleepTimer::Result next =
+      sleepTimer.Update(nowMs, !inputs.estopReleased, moving, !inputs.powerOk);
+  if (next == sleepState)
+    return;
+  using Result = SleepTimer::Result;
+  if (next == Result::Warning)
+  {
+    std::cerr << "[SLEEP] Going to sleep in " << SleepTimer::WARNING_MS / 1000
+              << " s. Press a rocker or send a command to stay awake." << std::endl;
+    buzzer.Play(Buzzer::SLEEP, nowMs);
+  }
+  else if (next == Result::Awake)
+  {
+    std::cerr << "[SLEEP] Staying awake" << std::endl;
+    buzzer.Stop();
+  }
+  sleepState = next;
+}
+
+// Ask Linux to shut down. After it halts, the board's POWER_OFF line (GPIO26,
+// gpio-poweroff) clears the wake latch and the 5 V supply turns off.
+void UpLift::PowerOff()
+{
+  std::cerr << "[SLEEP] Shutting down. Press a rocker to wake." << std::endl;
+  std::thread([]
+              {
+    // --no-block: returns at once; systemd then stops this service.
+    if (std::system("systemctl --no-block poweroff") != 0)
+      std::cerr << "[SLEEP] systemctl poweroff failed" << std::endl; })
+      .detach();
+}
+
+void UpLift::UpdateStatusOutputs(std::int64_t nowMs)
+{
+  using State = MotorSupervisor::State;
+  const State state = supervisor.Current();
+  StatusShow show = StatusShow::Off;
+  if (state == State::Sleeping || state == State::PowerLost)
+    show = StatusShow::Off;
+  else if (sleepState == SleepTimer::Result::Warning)
+    show = StatusShow::GoingToSleep;
+  else if (state == State::EStop)
+    show = StatusShow::EStop;
+  else if (state == State::Fault || supervisor.Retrying())
+    show = StatusShow::Fault;
+  else if (state == State::NeedsHoming)
+    show = StatusShow::NeedsHoming;
+  else if (state == State::Ready)
+    show = SteadyClock::now() - lastMoved < std::chrono::milliseconds(300) ? StatusShow::Moving : StatusShow::Ready;
+
+  BoardIO::Status status;
+  status.rockerLight = StatusLightOn(show, nowMs);
+  status.run = state != State::Sleeping && nowMs % 1000 < 500; // the program is running
+  status.can = canOk;
+  status.ble = phoneListening;
+  status.fault = state == State::EStop ? StatusLightOn(StatusShow::EStop, nowMs)
+                                       : state == State::Fault || supervisor.Retrying();
+  status.buzzer = buzzer.On(nowMs);
+  if (!board.SetStatus(status))
+    std::cerr << "[BOARD] Could not set the status lights" << std::endl;
 }
 
 /**
@@ -1138,7 +1251,11 @@ public:
     object_->registerMethod("StartNotify")
         .onInterface("org.bluez.GattCharacteristic1")
         .implementedAs([this]()
-                       { notifying_ = true; });
+                       {
+                         notifying_ = true;
+                         if (onStartNotify)
+                           onStartNotify();
+                       });
 
     object_->registerMethod("StopNotify")
         .onInterface("org.bluez.GattCharacteristic1")
@@ -1184,6 +1301,7 @@ public:
 
   // (value, D-Bus path of the phone that wrote it -- empty if unknown)
   std::function<void(const std::vector<uint8_t> &, const std::string &)> onWrite;
+  std::function<void()> onStartNotify;
   std::function<void()> onStopNotify;
   std::function<std::vector<uint8_t>()> onRead;
 
@@ -1352,6 +1470,7 @@ static void runBleGattServer(UpLift &uplift)
       commanderPath = device;
     }
     std::string cmd(value.begin(), value.end());
+    uplift.NotePhoneCommand();
     handleBleCommand(uplift, cmd);
   };
 
@@ -1364,8 +1483,13 @@ static void runBleGattServer(UpLift &uplift)
   };
 
   // BlueZ calls StopNotify when the last listening phone disconnects.
+  rxChar.onStartNotify = [&uplift]
+  { uplift.SetPhoneListening(true); };
   rxChar.onStopNotify = [&uplift]
-  { uplift.StopPhoneMoves("Phone stopped listening"); };
+  {
+    uplift.SetPhoneListening(false);
+    uplift.StopPhoneMoves("Phone stopped listening");
+  };
 
   BleAdvertisement advert(*connection, BLE_ADV_PATH, BLE_LOCAL_NAME, {BLE_SERVICE_UUID});
 

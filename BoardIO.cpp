@@ -35,12 +35,23 @@ constexpr unsigned POWER_PINS[] = {
 
 constexpr unsigned MOTOR_EN = 12;
 constexpr unsigned WDI = 18;
-constexpr unsigned OUTPUT_PINS[] = {MOTOR_EN, WDI};
+constexpr unsigned BUZZER = 13;     // 1 = on
+constexpr unsigned ROCKER_LIGHT = 0; // 1 = on. GPIO0 (ID_SD): this board has no HAT EEPROM
+constexpr unsigned OUTPUT_PINS[] = {MOTOR_EN, WDI, BUZZER, ROCKER_LIGHT};
+constexpr std::size_t OUTPUT_COUNT = sizeof(OUTPUT_PINS) / sizeof(OUTPUT_PINS[0]);
+
+// Board LEDs, 0 = on. Claimed as active-low, so "inactive" = off at start.
+constexpr unsigned LED_PINS[] = {
+    4, // RUN
+    7, // CAN
+    6, // BLE
+    5, // FAULT / E-STOP
+};
 
 // Claims pins that all share one setup. Every input has its resistors on the
 // board, so the CM4's own pull-ups stay off.
 gpiod_line_request *RequestLines(gpiod_chip *chip, const unsigned *pins, std::size_t count,
-                                 gpiod_line_direction direction, gpiod_line_edge edge)
+                                 gpiod_line_direction direction, gpiod_line_edge edge, bool activeLow = false)
 {
   gpiod_line_settings *settings = gpiod_line_settings_new();
   gpiod_line_config *lines = gpiod_line_config_new();
@@ -49,6 +60,7 @@ gpiod_line_request *RequestLines(gpiod_chip *chip, const unsigned *pins, std::si
   if (settings && lines && request)
   {
     bool ok = gpiod_line_settings_set_direction(settings, direction) == 0;
+    gpiod_line_settings_set_active_low(settings, activeLow);
     if (direction == GPIOD_LINE_DIRECTION_INPUT)
       ok = ok && gpiod_line_settings_set_bias(settings, GPIOD_LINE_BIAS_DISABLED) == 0 &&
            gpiod_line_settings_set_edge_detection(settings, edge) == 0;
@@ -70,11 +82,14 @@ gpiod_line_request *RequestLines(gpiod_chip *chip, const unsigned *pins, std::si
 BoardIO::~BoardIO()
 {
   SetMotorEnable(false);
+  SetStatus(Status{});
   stop_ = true;
   if (powerThread_.joinable())
     powerThread_.join();
   if (outputs_)
     gpiod_line_request_release(outputs_);
+  if (leds_)
+    gpiod_line_request_release(leds_);
   if (inputs_)
     gpiod_line_request_release(inputs_);
   if (power_)
@@ -91,8 +106,10 @@ bool BoardIO::Open()
     error_ = std::string("cannot open ") + CHIP + ": " + std::strerror(errno);
     return false;
   }
-  outputs_ = RequestLines(chip_, OUTPUT_PINS, 2, GPIOD_LINE_DIRECTION_OUTPUT, GPIOD_LINE_EDGE_NONE);
+  outputs_ = RequestLines(chip_, OUTPUT_PINS, OUTPUT_COUNT, GPIOD_LINE_DIRECTION_OUTPUT, GPIOD_LINE_EDGE_NONE);
   if (outputs_)
+    leds_ = RequestLines(chip_, LED_PINS, 4, GPIOD_LINE_DIRECTION_OUTPUT, GPIOD_LINE_EDGE_NONE, true);
+  if (leds_)
     inputs_ = RequestLines(chip_, INPUT_PINS, INPUT_COUNT, GPIOD_LINE_DIRECTION_INPUT, GPIOD_LINE_EDGE_NONE);
   if (inputs_)
     power_ = RequestLines(chip_, POWER_PINS, 2, GPIOD_LINE_DIRECTION_INPUT, GPIOD_LINE_EDGE_FALLING);
@@ -130,6 +147,20 @@ bool BoardIO::SetMotorEnable(bool on)
 {
   std::lock_guard<std::mutex> lock(outputMutex_);
   return SetOutput(MOTOR_EN, on);
+}
+
+bool BoardIO::SetStatus(const Status &status)
+{
+  std::lock_guard<std::mutex> lock(outputMutex_);
+  if (statusWritten_ && status == status_)
+    return true;
+  const auto value = [](bool on) { return on ? GPIOD_LINE_VALUE_ACTIVE : GPIOD_LINE_VALUE_INACTIVE; };
+  const gpiod_line_value leds[4] = {value(status.run), value(status.can), value(status.ble), value(status.fault)};
+  const bool ok = leds_ && gpiod_line_request_set_values(leds_, leds) == 0 &&
+                  SetOutput(BUZZER, status.buzzer) && SetOutput(ROCKER_LIGHT, status.rockerLight);
+  status_ = status;
+  statusWritten_ = ok;
+  return ok;
 }
 
 bool BoardIO::KickWatchdog()
