@@ -16,6 +16,23 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 source "$HERE/config"
 
 PI_GEN_REF="${PI_GEN_REF:-2026-12-15-raspios-trixie-arm64}"
+
+# Relative UPLIFT_SRC / UPLIFT_BIN are relative to this folder (os-image), so
+# ".." is the TBOSUplift checkout this folder is in, wherever it is run from.
+abs_path() { # path -> absolute path, or empty if it doesn't exist
+	case "$1" in
+	/*) [ -e "$1" ] && printf '%s' "$1" ;;
+	*) [ -e "$HERE/$1" ] && printf '%s' "$(cd "$(dirname "$HERE/$1")" && pwd)/$(basename "$1")" ;;
+	esac
+}
+for v in UPLIFT_SRC UPLIFT_BIN; do
+	if [ -n "${!v:-}" ]; then
+		p="$(abs_path "${!v}")" || true
+		[ -n "$p" ] || { echo "$v=${!v} not found (relative paths start from $HERE)"; exit 1; }
+		[ -d "$p" ] && p="$(cd "$p" && pwd)" # tidy "a/.." for the log
+		printf -v "$v" '%s' "$p"
+	fi
+done
 PIGEN_DIR="${PIGEN_DIR:-$HOME/tbos-pi-gen}"   # pi-gen refuses paths with spaces
 
 if [ -z "${FIRST_USER_PASS:-}" ]; then

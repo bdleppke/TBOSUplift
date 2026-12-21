@@ -53,9 +53,10 @@ An x86 Linux PC also works with Docker, after registering arm64 emulation once:
 
 1. Clone this repo on the build machine, then `cd TBOSUplift/os-image`.
 2. `cp config.example config`, then edit `config`. Set **one** of these:
-   * `UPLIFT_SRC=/home/tbos/TBOSUplift` (the default). The image build compiles it with CMake and then
-     removes the compilers. Check out the branch for the board first: `master` for the old Pi,
-     `new-board` for the CM4 controller.
+   * `UPLIFT_SRC=".."` (the default): the TBOSUplift checkout this `os-image` folder is in, whatever
+     branch is checked out. Relative paths start from the `os-image` folder; an absolute path such as
+     `/home/tbos/TBOSUplift` works too. The image build compiles it with CMake and then removes the
+     compilers.
    * `UPLIFT_BIN=/path/to/uplift`, a prebuilt aarch64 binary. Build it on a Trixie Pi against the same
      `phoenix6` version.
 

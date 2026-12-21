@@ -2,10 +2,13 @@
 # Lines here are bash; build.sh adds them to the pi-gen config.
 
 # --- the uplift service: give ONE of these ---------------------------------
-# A checkout of the TBOSUplift repo on the build machine (built inside the image):
-UPLIFT_SRC="/home/tbos/TBOSUplift"
+# A checkout of the TBOSUplift repo on the build machine (built inside the image).
+# Relative to this folder: ".." is the checkout this os-image folder is in, so
+# the image gets whatever branch is checked out there.
+UPLIFT_SRC=".."
 # ...or a prebuilt aarch64 executable (built on a 64-bit Trixie Pi against
-# the same phoenix6 version as below):
+# the same phoenix6 version as below; relative paths work the same way).
+# Set UPLIFT_SRC="" to use it:
 UPLIFT_BIN=""
 # Name of the executable the CMake build makes
 export UPLIFT_BIN_NAME="uplift"
