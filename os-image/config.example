@@ -1,0 +1,72 @@
+# TBOS UPLIFT image settings. Copy to "config" and edit, then run ./build.sh.
+# Lines here are bash; build.sh adds them to the pi-gen config.
+
+# --- the uplift service: give ONE of these ---------------------------------
+# A checkout of the TBOSUplift repo on the build machine (built inside the image).
+# Relative to this folder: ".." is the checkout this os-image folder is in, so
+# the image gets whatever branch is checked out there.
+UPLIFT_SRC=".."
+# ...or a prebuilt aarch64 executable (built on a 64-bit Trixie Pi against
+# the same phoenix6 version as below; relative paths work the same way).
+# Set UPLIFT_SRC="" to use it:
+UPLIFT_BIN=""
+# Name of the executable the CMake build makes
+export UPLIFT_BIN_NAME="uplift"
+# Extra Debian packages the build or the binary needs, space separated
+export UPLIFT_EXTRA_BUILD_DEPS=""
+export UPLIFT_EXTRA_RUNTIME_DEPS=""
+# 1 = also build the older libraries the code uses, if its CMakeLists.txt asks
+# for them: pigpio v79 and sdbus-c++ 1.6.0 (Trixie has neither). Set 0 once the
+# code is ported to libgpiod and sdbus-c++ 2.x.
+export LEGACY_LIBS="1"
+# 1 = build the OS even without the service (for bring-up tests only)
+export ALLOW_NO_APP="0"
+
+# --- CTRE Phoenix 6 -----------------------------------------------------------
+# Library season from deb.ctr-electronics.com/libs/<year>. The uplift code sets
+# its motor config with units (85_tps), which needs 2025 or newer; 2024 fails to
+# compile. The motor firmware must be from the same season (Phoenix Tuner X).
+export CTR_LIBS_YEAR="2025"
+# Pin an exact version (e.g. 25.4.2); empty = newest in that season
+export PHOENIX6_VERSION=""
+
+# --- board --------------------------------------------------------------------
+export CAN_BITRATE="1M"
+# Size of the partition for BLE bonds and saved positions, made on first boot
+export DATA_PART_MIB="256"
+# 1 = read-only root (overlayroot) from the second boot on. 0 = writable root
+export READONLY_ROOT="1"
+
+# --- Wi-Fi access point --------------------------------------------------------
+# 1 = the controller makes its own Wi-Fi network (no internet). 0 = Wi-Fi off
+WIFI_AP="1"
+WIFI_SSID="TBOSWIFI"
+# 8-63 characters. Leave empty here and pass it on the command line instead:
+#   FIRST_USER_PASS='...' WIFI_PASS='...' ./build.sh
+WIFI_PASS="${WIFI_PASS:-}"
+WIFI_COUNTRY="US"
+# 2.4 GHz channel. 6 stays clear of the Bluetooth LE advertising channels
+WIFI_CHANNEL="6"
+# 1 = allow SSH over the Wi-Fi: ssh tbos@10.42.0.1
+WIFI_SSH="0"
+# Other TCP ports to open on the Wi-Fi, space separated (all others are blocked).
+# 1250 = Phoenix diagnostic server, for Phoenix Tuner X (connect to 10.42.0.1).
+# Anyone who joins the Wi-Fi can then change motor settings and firmware, and
+# run the motors from Tuner X: keep WIFI_PASS secret, or set "" once tuning is done.
+# Never open 8888: pigpio lets anyone who reaches it drive the GPIO pins.
+WIFI_OPEN_PORTS="1250"
+
+# --- login (debug UART J10, and SSH if WIFI_SSH=1) ------------------------------
+TARGET_HOSTNAME="tbos-uplift"
+FIRST_USER_NAME="tbos"
+# Leave empty here and pass it on the command line instead:
+#   FIRST_USER_PASS='...' ./build.sh
+FIRST_USER_PASS="${FIRST_USER_PASS:-}"
+
+# --- output --------------------------------------------------------------------
+IMG_NAME="tbos-uplift"
+DEPLOY_COMPRESSION="xz"
+# 1 = build in Docker (needed on non-Debian hosts and on x86 PCs)
+USE_DOCKER="0"
+# pi-gen release to build from (tag on github.com/RPi-Distro/pi-gen)
+PI_GEN_REF="2026-12-15-raspios-trixie-arm64"

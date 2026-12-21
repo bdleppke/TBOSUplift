@@ -1,0 +1,48 @@
+#!/bin/sh
+# Mount the small writable partition, the only thing Linux writes. It holds
+#   bluetooth/  BLE bonding keys              -> /var/lib/bluetooth
+#   uplift/     the app's working directory   -> /var/lib/uplift
+#               (towerPositions.txt: the saved platform positions)
+# On the first boot after flashing it is created after the root partition.
+# The rest of the eMMC stays unused.
+set -eu
+
+LABEL=tbosdata
+SIZE_MIB=@DATA_PART_MIB@
+MNT=/var/lib/tbos-data
+
+log() { echo "tbos-data: $*"; }
+
+dev="$(blkid -L "$LABEL" 2>/dev/null || true)"
+if [ -z "$dev" ]; then
+	boot="$(findmnt -n -o SOURCE /boot/firmware)"
+	disk="/dev/$(lsblk -n -d -o PKNAME "$boot")"
+	case "$disk" in
+	*[0-9]) part="${disk}p3" ;;
+	*) part="${disk}3" ;;
+	esac
+	if [ -e "$part" ] || sfdisk -d "$disk" | grep -q "^$part "; then
+		log "$part exists but is not labelled $LABEL: leaving it alone"
+		exit 1
+	fi
+	log "first boot: creating a ${SIZE_MIB} MiB data partition $part"
+	echo ",${SIZE_MIB}MiB,L" | sfdisk --append --no-reread --no-tell-kernel "$disk"
+	partx -a -n 3 "$disk" || true
+	udevadm settle || true
+	[ -b "$part" ] || { log "kernel did not pick up $part"; exit 1; }
+	mkfs.ext4 -q -F -L "$LABEL" "$part"
+	dev="$part"
+fi
+
+# Repairs only what is safe to repair automatically
+e2fsck -p "$dev" || [ $? -lt 4 ]
+mkdir -p "$MNT"
+# Not 'sync': uplift rewrites towerPositions.txt 50 times a second. The kernel
+# writes it out every few seconds instead (see tbos-data sysctl).
+mountpoint -q "$MNT" || mount -o noatime,nodev,nosuid,noexec "$dev" "$MNT"
+for d in bluetooth uplift; do
+	mkdir -p "$MNT/$d" "/var/lib/$d"
+	chmod 700 "$MNT/$d"
+	mountpoint -q "/var/lib/$d" || mount --bind "$MNT/$d" "/var/lib/$d"
+done
+log "$dev mounted on $MNT"

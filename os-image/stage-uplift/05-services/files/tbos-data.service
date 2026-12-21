@@ -1,0 +1,12 @@
+[Unit]
+Description=TBOS data partition (BLE bonds and saved platform positions)
+After=local-fs.target
+Before=bluetooth.service uplift.service tbos-firstboot.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/tbos-data
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,57 @@
+#!/bin/sh
+# tbos-maint status | rw | ro
+#   status  show whether the root is read-only and where the saved data lives
+#   rw      make the root writable from the next boot (to update uplift)
+#   ro      make it read-only again from the next boot
+# For a one-off change without rebooting twice: sudo overlayroot-chroot
+set -eu
+
+CMDLINE=/boot/firmware/cmdline.txt
+
+need_root() {
+	[ "$(id -u)" = 0 ] || { echo "run with sudo"; exit 1; }
+}
+
+edit_cmdline() {
+	mount -o remount,rw /boot/firmware
+	sed -i "$1" "$CMDLINE"
+	sync
+	mount -o remount,ro /boot/firmware || true
+}
+
+case "${1:-status}" in
+status)
+	if grep -q "overlayroot=tmpfs" /proc/cmdline; then
+		echo "root: read-only (changes are kept in RAM and lost at reboot)"
+	else
+		echo "root: writable"
+	fi
+	if grep -q "overlayroot=tmpfs" "$CMDLINE"; then
+		echo "next boot: read-only"
+	else
+		echo "next boot: writable"
+	fi
+	findmnt /var/lib/bluetooth || echo "BLE bonds: NOT on the data partition (lost at reboot)"
+	findmnt /var/lib/uplift || echo "Saved positions: NOT on the data partition (lost at reboot)"
+	if [ -f /etc/hostapd/hostapd.conf ]; then
+		echo "Wi-Fi access point: $(systemctl is-active hostapd.service || true)"
+	fi
+	systemctl --no-pager --lines=0 status uplift.service || true
+	;;
+rw)
+	need_root
+	edit_cmdline "s/overlayroot=tmpfs //g"
+	echo "Root will be writable after: sudo reboot"
+	;;
+ro)
+	need_root
+	if ! grep -q "overlayroot=tmpfs" "$CMDLINE"; then
+		edit_cmdline "s/^/overlayroot=tmpfs /"
+	fi
+	echo "Root will be read-only after: sudo reboot"
+	;;
+*)
+	echo "usage: tbos-maint status | rw | ro"
+	exit 2
+	;;
+esac

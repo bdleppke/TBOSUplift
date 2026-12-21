@@ -1,0 +1,12 @@
+[Unit]
+Description=TBOS first boot: enable the read-only root, then reboot
+ConditionPathExists=!/etc/tbos-firstboot-done
+After=local-fs.target systemd-machine-id-commit.service tbos-data.service
+Before=uplift.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/tbos-firstboot
+
+[Install]
+WantedBy=multi-user.target

@@ -1,0 +1,8 @@
+# Longer TX queue for SocketCAN (default 10 frames drops Phoenix 6 traffic
+# under load). Keeps the kernel name (can0).
+[Match]
+Type=can
+
+[Link]
+NamePolicy=kernel
+TransmitQueueLength=1024
