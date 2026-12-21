@@ -1,0 +1,16 @@
+# Only what the uplift service, its hardware and field debugging need.
+# Installed with --no-install-recommends on top of pi-gen stage0+stage1
+# (kernel, firmware, raspi-config, systemd-timesyncd, netbase).
+
+# BLE: BlueZ + the CM4 radio's Bluetooth firmware
+bluez bluez-firmware rfkill
+# CAN (MCP251863 -> can0, SocketCAN); phoenix6 depends on can-utils
+can-utils iproute2
+# GPIO (libgpiod v2) and I2C (FRAM) runtime + bench tools
+libgpiod3 gpiod i2c-tools
+# Read-only root and the small data partition for BLE bonds
+overlayroot fdisk e2fsprogs
+# HTTPS for the CTRE apt repo at build time
+ca-certificates
+# Service login on the debug UART (J10)
+sudo less nano

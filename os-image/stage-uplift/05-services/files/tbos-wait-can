@@ -1,0 +1,14 @@
+#!/bin/sh
+# Wait up to 5 s for can0 to be up before uplift starts. Never fails: if the
+# CAN controller is missing, uplift still starts so it can report CAN_LOST
+# over BLE.
+i=0
+while [ "$i" -lt 50 ]; do
+	if [ -n "$(ip link show dev can0 up 2>/dev/null)" ]; then
+		exit 0
+	fi
+	sleep 0.1
+	i=$((i + 1))
+done
+echo "tbos-wait-can: can0 is not up after 5 s (check the MCP251863 / dtoverlay)"
+exit 0

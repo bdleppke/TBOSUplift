@@ -1,0 +1,8 @@
+# MCP251863 on SPI0 (mcp251xfd) -> can0, the Kraken/TalonFX bus (J5)
+[Match]
+Name=can0
+
+[CAN]
+BitRate=@CAN_BITRATE@
+# Come back from bus-off on its own
+RestartSec=100ms

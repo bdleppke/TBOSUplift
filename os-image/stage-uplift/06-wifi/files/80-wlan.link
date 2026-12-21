@@ -1,0 +1,6 @@
+# Keep the kernel name (wlan0)
+[Match]
+Type=wlan
+
+[Link]
+NamePolicy=kernel
