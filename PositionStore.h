@@ -18,10 +18,13 @@ struct PlatformState {
     int32_t tail_height_um = 0;
     uint16_t flags = 0;                             // see FLAG_*
     uint16_t cab_down_current_limit_dA = 0;         // stator limit while cab moves down, 0.1 A units
+    uint16_t idle_sleep_min  = 0;                   // set from the phone (FLAG_SLEEP_SET); 0 = never
+    uint16_t estop_sleep_min = 0;
     static constexpr uint16_t FLAG_VALID  = 1u << 0; // position is trustworthy
     static constexpr uint16_t FLAG_HOMED  = 1u << 1; // a tower top/bottom limit (wired to Kraken) has re-zeroed it
     static constexpr uint16_t FLAG_MOVING = 1u << 2; // saved mid-move: the motors may have coasted on
     static constexpr uint16_t FLAG_APPROX = 1u << 3; // power was cut mid-move since the last limit switch
+    static constexpr uint16_t FLAG_SLEEP_SET = 1u << 4; // the sleep times above are set (else: defaults)
 };
 
 class PositionStore {

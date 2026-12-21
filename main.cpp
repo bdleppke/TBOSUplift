@@ -164,6 +164,12 @@ private:
   std::int64_t phoneCommandsSeen = 0;
   std::atomic<std::int64_t> phoneCommands{0};
   std::atomic<bool> phoneListening{false};
+
+  // Sleep times in minutes, 0 = never. Set from the phone, kept in the FRAM.
+  std::atomic<int> idleSleepMin{static_cast<int>(SleepTimer::IDLE_MS / SleepTimer::MINUTE)};
+  std::atomic<int> estopSleepMin{static_cast<int>(SleepTimer::ESTOP_MS / SleepTimer::MINUTE)};
+  std::atomic<bool> sleepTimesChanged{false};
+  bool sleepTimesSet = false; // main thread: save them even without a position
   RockerGate::Command lastCommand = RockerGate::Command::None;
   Homing homing;
   bool homingHeld = false;
@@ -241,6 +247,22 @@ public:
 
   // BLE threads: a command arrived / a phone started or stopped listening.
   void NotePhoneCommand() { ++phoneCommands; }
+
+  // ---- Sleep times from the phone (BLE thread; only touch atomics) ----
+  // false if out of range. 0 = never sleep for that reason.
+  bool SetSleepMinutes(bool estop, int minutes)
+  {
+    if (minutes < 0 || minutes > SleepTimer::MAX_MINUTES)
+      return false;
+    (estop ? estopSleepMin : idleSleepMin) = minutes;
+    sleepTimesChanged = true;
+    return true;
+  }
+  std::string SleepReport() const
+  {
+    return "idlesleep:" + std::to_string(idleSleepMin.load()) + ",estopsleep:" + std::to_string(estopSleepMin.load());
+  }
+
   void SetPhoneListening(bool listening) { phoneListening = listening; }
 
   // False while the E-stop is pressed, the motors are starting, the position is
@@ -487,6 +509,17 @@ void UpLift::LoadPositions()
     storageFailed = true;
     return;
   }
+  if (saved && (saved->flags & tbos::PlatformState::FLAG_SLEEP_SET))
+  {
+    idleSleepMin = std::min<int>(saved->idle_sleep_min, SleepTimer::MAX_MINUTES);
+    estopSleepMin = std::min<int>(saved->estop_sleep_min, SleepTimer::MAX_MINUTES);
+    sleepTimesSet = true;
+    snapshot = *saved;
+    lastSaved = *saved;
+    snapshotValid = true;
+  }
+  std::cerr << "[SLEEP] Sleep after " << idleSleepMin << " min idle, " << estopSleepMin
+            << " min E-stop (0 = never)" << std::endl;
   if (!saved || !(saved->flags & tbos::PlatformState::FLAG_VALID))
   {
     std::cerr << "[POS] No saved position. Hold DECK DOWN until the platform is fully lowered." << std::endl;
@@ -514,22 +547,32 @@ void UpLift::LoadPositions()
 // unless forced).
 void UpLift::SavePositions(SteadyClock::time_point now, bool force)
 {
-  if (!positionKnown)
-    return;
+  if (!positionKnown && !sleepTimesSet)
+    return; // nothing worth keeping
 
   tbos::PlatformState next;
   {
     std::lock_guard<std::mutex> lock(saveMutex);
     next = snapshot; // keeps the fields this program doesn't use
   }
-  for (int i = 0; i < MOTORS; ++i)
-    next.rotor_mrot[MOTOR_TOWERS[i]] = static_cast<std::int32_t>(std::lround(lastGood[i] * 1000.0));
-  const bool moving = now - lastMoved < std::chrono::milliseconds(200);
-  next.flags = tbos::PlatformState::FLAG_VALID | tbos::PlatformState::FLAG_HOMED;
-  if (moving)
-    next.flags |= tbos::PlatformState::FLAG_MOVING;
-  if (positionApprox)
-    next.flags |= tbos::PlatformState::FLAG_APPROX;
+  next.flags = 0;
+  if (sleepTimesSet)
+  {
+    next.flags |= tbos::PlatformState::FLAG_SLEEP_SET;
+    next.idle_sleep_min = static_cast<std::uint16_t>(idleSleepMin.load());
+    next.estop_sleep_min = static_cast<std::uint16_t>(estopSleepMin.load());
+  }
+  if (positionKnown)
+  {
+    for (int i = 0; i < MOTORS; ++i)
+      next.rotor_mrot[MOTOR_TOWERS[i]] = static_cast<std::int32_t>(std::lround(lastGood[i] * 1000.0));
+    const bool moving = now - lastMoved < std::chrono::milliseconds(200);
+    next.flags |= tbos::PlatformState::FLAG_VALID | tbos::PlatformState::FLAG_HOMED;
+    if (moving)
+      next.flags |= tbos::PlatformState::FLAG_MOVING;
+    if (positionApprox)
+      next.flags |= tbos::PlatformState::FLAG_APPROX;
+  }
 
   std::lock_guard<std::mutex> lock(saveMutex);
   if (savingStopped)
@@ -537,7 +580,8 @@ void UpLift::SavePositions(SteadyClock::time_point now, bool force)
   snapshot = next;
   snapshotValid = true;
 
-  bool changed = next.flags != lastSaved.flags;
+  bool changed = next.flags != lastSaved.flags || next.idle_sleep_min != lastSaved.idle_sleep_min ||
+                 next.estop_sleep_min != lastSaved.estop_sleep_min;
   for (int i = 0; i < MOTORS; ++i)
     changed = changed || std::abs(next.rotor_mrot[i] - lastSaved.rotor_mrot[i]) > 5;
   if (!changed || (!force && now - lastSaveTime < std::chrono::milliseconds(50)))
@@ -870,6 +914,13 @@ void UpLift::UpLiftPeriodic()
 void UpLift::UpdateSleep(SteadyClock::time_point now)
 {
   const std::int64_t nowMs = ToMs(now);
+  sleepTimer.SetTimes(idleSleepMin * SleepTimer::MINUTE, estopSleepMin * SleepTimer::MINUTE);
+  if (sleepTimesChanged.exchange(false))
+  {
+    std::cerr << "[SLEEP] From the phone: " << SleepReport() << std::endl;
+    sleepTimesSet = true;
+    SavePositions(now, true);
+  }
   const std::int64_t commands = phoneCommands;
   bool active = commands != phoneCommandsSeen;
   phoneCommandsSeen = commands;
@@ -1107,8 +1158,11 @@ void UpLift::DisabledPeriodic() {}
  *     RAISE:cab / LOWER:cab / STOP:cab
  *     RAISE:tail / LOWER:tail / STOP:tail
  *     SET:cab:NN / SET:tail:NN     (NN = 0-100)
+ *     SETSLEEP:idle:NN / SETSLEEP:estop:NN
+ *                                  sleep after NN minutes idle / with the
+ *                                  E-stop held (0 = never, at most 1440)
  *   Notify (RX) feedback:
- *     "cab:45,tail:30"
+ *     "cab:45,tail:30,idlesleep:30,estopsleep:10"
  *
  * Structure:
  *   - GattApplication: object at BLE_APP_PATH with an ObjectManager. sdbus-c++
@@ -1157,6 +1211,19 @@ static void handleBleCommand(UpLift &uplift, const std::string &rawCmd)
   std::getline(ss, action, ':');
   std::getline(ss, zone, ':');
   std::getline(ss, valueStr, ':');
+
+  // Sleep times: SETSLEEP:idle:NN / SETSLEEP:estop:NN (minutes, 0 = never).
+  // The feedback reports them as idlesleep:NN,estopsleep:NN.
+  if (action == "SETSLEEP" && (zone == "idle" || zone == "estop"))
+  {
+    char *end = nullptr;
+    const long minutes = std::strtol(valueStr.c_str(), &end, 10);
+    if (valueStr.empty() || *end != '\0' || !uplift.SetSleepMinutes(zone == "estop", static_cast<int>(minutes)))
+    {
+      std::cerr << "[BLE] Bad sleep time: " << valueStr << std::endl;
+    }
+    return;
+  }
 
   if (zone != "cab" && zone != "tail")
   {
@@ -1214,7 +1281,7 @@ static void handleBleCommand(UpLift &uplift, const std::string &rawCmd)
 static std::string buildPositionFeedback(UpLift &uplift)
 {
   std::ostringstream out;
-  out << "cab:" << uplift.GetCab() << ",tail:" << uplift.GetTail();
+  out << "cab:" << uplift.GetCab() << ",tail:" << uplift.GetTail() << "," << uplift.SleepReport();
   return out.str();
 }
 

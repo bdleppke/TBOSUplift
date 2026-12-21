@@ -522,6 +522,19 @@ constexpr bool LongEStopSleepsSooner()
 }
 static_assert(LongEStopSleepsSooner());
 
+constexpr bool NewTimesApplyAtOnce()
+{
+  SleepTimer t;
+  using R = SleepTimer::Result;
+  t.Update(0, false, false, false);
+  t.SetTimes(5 * MIN, 0);
+  if (t.Update(5 * MIN - 1, false, false, false) != R::Awake || t.Update(5 * MIN, false, false, false) != R::Warning)
+    return false;
+  t.SetTimes(0, 0); // "never" during the warning cancels it
+  return t.Update(5 * MIN + 1000, true, false, false) == R::Awake;
+}
+static_assert(NewTimesApplyAtOnce());
+
 constexpr bool ZeroMeansNever()
 {
   SleepTimer t(0, 0);

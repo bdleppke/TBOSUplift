@@ -113,6 +113,18 @@ public:
   constexpr explicit SleepTimer(std::int64_t idleMs = IDLE_MS, std::int64_t estopMs = ESTOP_MS)
       : idleMs_(idleMs), estopMs_(estopMs) {}
 
+  static constexpr int MAX_MINUTES = 24 * 60;
+
+  // New times (0 = never). Takes effect at once; the idle time counts from the
+  // last activity, as before.
+  constexpr void SetTimes(std::int64_t idleMs, std::int64_t estopMs)
+  {
+    idleMs_ = idleMs;
+    estopMs_ = estopMs;
+  }
+  constexpr std::int64_t IdleMs() const { return idleMs_; }
+  constexpr std::int64_t EStopMs() const { return estopMs_; }
+
   // Someone is there: a rocker, fob or phone command, or the E-stop changed.
   constexpr void Activity(std::int64_t nowMs)
   {

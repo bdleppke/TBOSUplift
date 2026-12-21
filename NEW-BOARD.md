@@ -63,8 +63,10 @@ then and it stays awake. Then it saves the positions and shuts down, and the boa
 never moves the platform. The phone and the fob can't wake it. Switching the cab switch off and on also
 starts it.
 
-The times are fixed in `StatusOutputs.hpp` for now (`IDLE_MS`, `ESTOP_MS`; 0 = never). Setting them from the
-phone needs a change in the phone app.
+**Setting the times:** in the phone app, on the Connection page under "Controller Sleep" (0 = never, at
+most 1440 minutes). They are kept in the position memory and survive restarts. Over Bluetooth this is
+`SETSLEEP:idle:NN` and `SETSLEEP:estop:NN`, and the feedback adds `idlesleep:NN,estopsleep:NN`. Without a
+setting from the phone, the defaults in `StatusOutputs.hpp` apply (`IDLE_MS`, `ESTOP_MS`).
 
 ## Status light (rocker backlights)
 
@@ -105,12 +107,11 @@ Motors NOT connected to the platform. Watch the log with `journalctl -u uplift -
 7. `sudo pkill -STOP uplift` mid-move: the relays open within about 0.2 s. (`sudo pkill -CONT uplift` after.)
 8. Switch the cab switch off and on, still and mid-move: the positions come back.
 9. Lights and buzzer: check each pattern in the table above, and that the buzzer can be heard from the cab.
-10. Sleep: set `IDLE_MS` to 1 minute for the test. It beeps, sleeps, and wakes with a rocker press without
+10. Sleep: set "After no use" to 1 minute in the phone app. It beeps, sleeps, and wakes with a rocker press without
     moving. Also check the board's sleep current (target < 0.5 mA).
 11. Unplug one motor's CAN, then its power: everything stops, and the light shows a fault.
 
 ## Not done yet
 
-* Setting the sleep times from the phone
 * Telling the phone app about the E-stop, faults and homing; the 300 ms phone keep-alive; Bluetooth bonding.
   These need changes in the phone app too
