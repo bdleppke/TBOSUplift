@@ -31,6 +31,7 @@
 #include "ctre/phoenix6/TalonFX.hpp"
 #include "UpLiftBase.hpp"
 #include "IdlePark.hpp"
+#include "CabDownLimit.hpp"
 // #include "Joystick.hpp"
 
 using namespace std;
@@ -102,6 +103,13 @@ private:
   // so the BLE threads can read them without touching the Phoenix API.
   std::atomic<double> cabPos{0.0};
   std::atomic<double> tailPos{0.0};
+
+  // Stator current limit (amps) on the two cab motors while the cab is driven
+  // down. Set from the phone (SETCURRENTLIMIT:cab:NN); applied by the main
+  // thread in ApplyCabCurrentLimit().
+  std::atomic<double> cabDownLimitAmps{CabDownLimit::DEFAULT_AMPS};
+  CabDownLimit cabDownLimit; // main thread only
+  bool cabDownLimitFailed = false;
 
   // True from the moment a phone starts a move in that zone until it is
   // stopped. Used only to stop phone-started moves if the phone goes away.
@@ -186,8 +194,38 @@ public:
   // Once the zone has arrived and settled, its motors are switched off until
   // the target changes or the platform slips (see IdlePark.hpp).
   // MAIN THREAD ONLY.
+  // Sends the cab motors the current limit they should have right now. Only
+  // talks to them when that changes. MAIN THREAD ONLY.
+  void ApplyCabCurrentLimit()
+  {
+    const CabDownLimit::Change change =
+        cabDownLimit.Next(cabTargetRotations.load(), cabPos.load(), cabDownLimitAmps.load());
+    if (!change.needed)
+      return;
+    configs::CurrentLimitsConfigs limits{}; // Phoenix defaults: 120 A stator
+    if (change.limited)
+      limits.StatorCurrentLimit = units::current::ampere_t{change.amps};
+    const bool driverOk = driverCabLeader.GetConfigurator().Apply(limits, 50_ms).IsOK();
+    const bool passengerOk = passengerCabFollower.GetConfigurator().Apply(limits, 50_ms).IsOK();
+    if (driverOk && passengerOk)
+    {
+      cabDownLimit.Applied(change);
+      cabDownLimitFailed = false;
+      if (change.limited)
+        std::cout << "[LIMIT] Cab down: " << change.amps << " A" << std::endl;
+      else
+        std::cout << "[LIMIT] Cab normal (120 A)" << std::endl;
+    }
+    else if (!cabDownLimitFailed)
+    {
+      cabDownLimitFailed = true; // retried every tick; logged once
+      std::cerr << "[LIMIT] Could not set the cab current limit" << std::endl;
+    }
+  }
+
   bool ApplySyncedPositionControl()
   {
+    ApplyCabCurrentLimit();
     const bool cabOk = DriveZone("cab", driverCabLeader, passengerCabFollower,
                                  cabTargetRotations.load(), percentFullScaleCab, cabIdle, cabFollowerGoal);
     const bool tailOk = DriveZone("tail", driverTailLeader, passengerTailFollower,
@@ -271,6 +309,13 @@ public:
 
   // Position as 0-100 percent of real travel, from the cached measurement.
   // Safe to call from any thread.
+  // ---- Cab down current limit (BLE thread; only touches atomics) ----
+  void SetCabDownCurrentLimitAmps(double amps)
+  {
+    cabDownLimitAmps = CabDownLimit::Clamp(amps);
+  }
+  int GetCabDownCurrentLimitAmps() const { return static_cast<int>(std::lround(cabDownLimitAmps.load())); }
+
   int GetCab()
   {
     int pct = (int)std::lround(cabPos.load() * 100.0 / percentFullScaleCab);
@@ -825,8 +870,10 @@ void UpLift::DisabledPeriodic()
  *     RAISE:cab / LOWER:cab / STOP:cab
  *     RAISE:tail / LOWER:tail / STOP:tail
  *     SET:cab:NN / SET:tail:NN     (NN = 0-100)
+ *     SETCURRENTLIMIT:cab:NN       stator current limit (amps, 0-120) on the
+ *                                  two cab motors while the cab moves down
  *   Notify (RX) feedback:
- *     "cab:45,tail:30"
+ *     "cab:45,tail:30,cabdowncurrentlimit:40"
  *
  * Structure:
  *   - GattApplication: object at BLE_APP_PATH with an ObjectManager. sdbus-c++
@@ -923,6 +970,23 @@ static void handleBleCommand(UpLift &uplift, const std::string &rawCmd)
       std::cerr << "[BLE] Bad SET value: " << valueStr << std::endl;
     }
   }
+  else if (action == "SETCURRENTLIMIT")
+  {
+    if (zone != "cab")
+    {
+      std::cerr << "[BLE] SETCURRENTLIMIT only supported for cab" << std::endl;
+      return;
+    }
+    char *end = nullptr;
+    const double amps = std::strtod(valueStr.c_str(), &end);
+    if (valueStr.empty() || *end != '\0')
+    {
+      std::cerr << "[BLE] Bad SETCURRENTLIMIT value: " << valueStr << std::endl;
+      return;
+    }
+    std::cout << "[BLE] SETCURRENTLIMIT cab -> " << CabDownLimit::Clamp(amps) << " A" << std::endl;
+    uplift.SetCabDownCurrentLimitAmps(amps);
+  }
   else
   {
     std::cerr << "[BLE] Unknown command: " << cmd << std::endl;
@@ -932,7 +996,8 @@ static void handleBleCommand(UpLift &uplift, const std::string &rawCmd)
 static std::string buildPositionFeedback(UpLift &uplift)
 {
   std::ostringstream out;
-  out << "cab:" << uplift.GetCab() << ",tail:" << uplift.GetTail();
+  out << "cab:" << uplift.GetCab() << ",tail:" << uplift.GetTail()
+      << ",cabdowncurrentlimit:" << uplift.GetCabDownCurrentLimitAmps();
   return out.str();
 }
 
