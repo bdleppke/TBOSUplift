@@ -29,6 +29,7 @@
 #include "ctre/phoenix6/TalonFX.hpp"
 #include "UpLiftBase.hpp"
 #include "IdlePark.hpp"
+#include "CabDownLimit.hpp"
 #include "BoardIO.hpp"
 #include "Homing.hpp"
 #include "MotorSupervisor.hpp"
@@ -107,6 +108,14 @@ private:
   std::atomic<double> cabPos{0.0};
   std::atomic<double> tailPos{0.0};
 
+  // Stator current limit (amps) on the two cab motors while the cab is driven
+  // down. Set from the phone (SETCURRENTLIMIT:cab:NN); applied by the main
+  // thread in ApplyCabCurrentLimit().
+  std::atomic<double> cabDownLimitAmps{CabDownLimit::DEFAULT_AMPS};
+  std::atomic<bool> cabDownLimitChanged{false};
+  CabDownLimit cabDownLimit; // main thread only
+  bool cabDownLimitFailed = false;
+
   // True from the moment a phone starts a move in that zone until it is
   // stopped. Used only to stop phone-started moves if the phone goes away.
   std::atomic<bool> cabPhoneMove{false};
@@ -170,6 +179,7 @@ private:
   std::atomic<int> estopSleepMin{static_cast<int>(SleepTimer::ESTOP_MS / SleepTimer::MINUTE)};
   std::atomic<bool> sleepTimesChanged{false};
   bool sleepTimesSet = false; // main thread: save them even without a position
+  bool currentLimitSet = false; // the same for the cab down current limit
   RockerGate::Command lastCommand = RockerGate::Command::None;
   Homing homing;
   bool homingHeld = false;
@@ -310,8 +320,41 @@ public:
   // Once the zone has arrived and settled, its motors are switched off until
   // the target changes or the platform slips (see IdlePark.hpp).
   // MAIN THREAD ONLY.
+  // Sends the cab motors the current limit they should have right now. Only
+  // talks to them when that changes. MAIN THREAD ONLY.
+  void ApplyCabCurrentLimit()
+  {
+    const CabDownLimit::Change change =
+        cabDownLimit.Next(cabTargetRotations.load(), cabPos.load(), cabDownLimitAmps.load());
+    if (!change.needed)
+      return;
+    configs::CurrentLimitsConfigs limits{}; // Phoenix defaults: 120 A stator
+    if (change.limited)
+      limits.StatorCurrentLimit = units::current::ampere_t{change.amps};
+    board.KickWatchdog(); // each Apply can wait 50 ms
+    const bool driverOk = driverCabLeader.GetConfigurator().Apply(limits, 50_ms).IsOK();
+    board.KickWatchdog(); // each Apply can wait 50 ms
+    const bool passengerOk = passengerCabFollower.GetConfigurator().Apply(limits, 50_ms).IsOK();
+    board.KickWatchdog(); // each Apply can wait 50 ms
+    if (driverOk && passengerOk)
+    {
+      cabDownLimit.Applied(change);
+      cabDownLimitFailed = false;
+      if (change.limited)
+        std::cout << "[LIMIT] Cab down: " << change.amps << " A" << std::endl;
+      else
+        std::cout << "[LIMIT] Cab normal (120 A)" << std::endl;
+    }
+    else if (!cabDownLimitFailed)
+    {
+      cabDownLimitFailed = true; // retried every tick; logged once
+      std::cerr << "[LIMIT] Could not set the cab current limit" << std::endl;
+    }
+  }
+
   bool ApplySyncedPositionControl()
   {
+    ApplyCabCurrentLimit();
     const bool cabOk = DriveZone("cab", driverCabLeader, passengerCabFollower,
                                  cabTargetRotations.load(), percentFullScaleCab, cabIdle, cabFollowerGoal);
     const bool tailOk = DriveZone("tail", driverTailLeader, passengerTailFollower,
@@ -395,6 +438,14 @@ public:
 
   // Position as 0-100 percent of real travel, from the cached measurement.
   // Safe to call from any thread.
+  // ---- Cab down current limit (BLE thread; only touches atomics) ----
+  void SetCabDownCurrentLimitAmps(double amps)
+  {
+    cabDownLimitAmps = CabDownLimit::Clamp(amps);
+    cabDownLimitChanged = true;
+  }
+  int GetCabDownCurrentLimitAmps() const { return static_cast<int>(std::lround(cabDownLimitAmps.load())); }
+
   int GetCab()
   {
     int pct = (int)std::lround(cabPos.load() * 100.0 / percentFullScaleCab);
@@ -509,17 +560,26 @@ void UpLift::LoadPositions()
     storageFailed = true;
     return;
   }
-  if (saved && (saved->flags & tbos::PlatformState::FLAG_SLEEP_SET))
+  if (saved && (saved->flags & (tbos::PlatformState::FLAG_SLEEP_SET | tbos::PlatformState::FLAG_ILIM_SET)))
   {
-    idleSleepMin = std::min<int>(saved->idle_sleep_min, SleepTimer::MAX_MINUTES);
-    estopSleepMin = std::min<int>(saved->estop_sleep_min, SleepTimer::MAX_MINUTES);
-    sleepTimesSet = true;
+    if (saved->flags & tbos::PlatformState::FLAG_SLEEP_SET)
+    {
+      idleSleepMin = std::min<int>(saved->idle_sleep_min, SleepTimer::MAX_MINUTES);
+      estopSleepMin = std::min<int>(saved->estop_sleep_min, SleepTimer::MAX_MINUTES);
+      sleepTimesSet = true;
+    }
+    if (saved->flags & tbos::PlatformState::FLAG_ILIM_SET)
+    {
+      cabDownLimitAmps = CabDownLimit::Clamp(saved->cab_down_current_limit_dA / 10.0);
+      currentLimitSet = true;
+    }
     snapshot = *saved;
     lastSaved = *saved;
     snapshotValid = true;
   }
   std::cerr << "[SLEEP] Sleep after " << idleSleepMin << " min idle, " << estopSleepMin
             << " min E-stop (0 = never)" << std::endl;
+  std::cerr << "[LIMIT] Cab down current limit " << cabDownLimitAmps << " A" << std::endl;
   if (!saved || !(saved->flags & tbos::PlatformState::FLAG_VALID))
   {
     std::cerr << "[POS] No saved position. Hold DECK DOWN until the platform is fully lowered." << std::endl;
@@ -547,7 +607,7 @@ void UpLift::LoadPositions()
 // unless forced).
 void UpLift::SavePositions(SteadyClock::time_point now, bool force)
 {
-  if (!positionKnown && !sleepTimesSet)
+  if (!positionKnown && !sleepTimesSet && !currentLimitSet)
     return; // nothing worth keeping
 
   tbos::PlatformState next;
@@ -561,6 +621,11 @@ void UpLift::SavePositions(SteadyClock::time_point now, bool force)
     next.flags |= tbos::PlatformState::FLAG_SLEEP_SET;
     next.idle_sleep_min = static_cast<std::uint16_t>(idleSleepMin.load());
     next.estop_sleep_min = static_cast<std::uint16_t>(estopSleepMin.load());
+  }
+  if (currentLimitSet)
+  {
+    next.flags |= tbos::PlatformState::FLAG_ILIM_SET;
+    next.cab_down_current_limit_dA = static_cast<std::uint16_t>(std::lround(cabDownLimitAmps.load() * 10.0));
   }
   if (positionKnown)
   {
@@ -581,7 +646,8 @@ void UpLift::SavePositions(SteadyClock::time_point now, bool force)
   snapshotValid = true;
 
   bool changed = next.flags != lastSaved.flags || next.idle_sleep_min != lastSaved.idle_sleep_min ||
-                 next.estop_sleep_min != lastSaved.estop_sleep_min;
+                 next.estop_sleep_min != lastSaved.estop_sleep_min ||
+                 next.cab_down_current_limit_dA != lastSaved.cab_down_current_limit_dA;
   for (int i = 0; i < MOTORS; ++i)
     changed = changed || std::abs(next.rotor_mrot[i] - lastSaved.rotor_mrot[i]) > 5;
   if (!changed || (!force && now - lastSaveTime < std::chrono::milliseconds(50)))
@@ -791,6 +857,7 @@ void UpLift::EnterState(MotorSupervisor::State state)
   {
   case State::Configuring:
     configStep = 0;
+    cabDownLimit.Reset(); // the full configuration restores the default limit
     break;
   case State::Settling:
     settledTicks = 0;
@@ -919,6 +986,11 @@ void UpLift::UpdateSleep(SteadyClock::time_point now)
   {
     std::cerr << "[SLEEP] From the phone: " << SleepReport() << std::endl;
     sleepTimesSet = true;
+    SavePositions(now, true);
+  }
+  if (cabDownLimitChanged.exchange(false))
+  {
+    currentLimitSet = true;
     SavePositions(now, true);
   }
   const std::int64_t commands = phoneCommands;
@@ -1161,8 +1233,10 @@ void UpLift::DisabledPeriodic() {}
  *     SETSLEEP:idle:NN / SETSLEEP:estop:NN
  *                                  sleep after NN minutes idle / with the
  *                                  E-stop held (0 = never, at most 1440)
+ *     SETCURRENTLIMIT:cab:NN       stator current limit (amps, 0-120) on the
+ *                                  two cab motors while the cab moves down
  *   Notify (RX) feedback:
- *     "cab:45,tail:30,idlesleep:30,estopsleep:10"
+ *     "cab:45,tail:30,cabdowncurrentlimit:40,idlesleep:30,estopsleep:10"
  *
  * Structure:
  *   - GattApplication: object at BLE_APP_PATH with an ObjectManager. sdbus-c++
@@ -1255,6 +1329,23 @@ static void handleBleCommand(UpLift &uplift, const std::string &rawCmd)
     else
       uplift.StopTail();
   }
+  else if (action == "SETCURRENTLIMIT")
+  {
+    if (zone != "cab")
+    {
+      std::cerr << "[BLE] SETCURRENTLIMIT only supported for cab" << std::endl;
+      return;
+    }
+    char *end = nullptr;
+    const double amps = std::strtod(valueStr.c_str(), &end);
+    if (valueStr.empty() || *end != '\0')
+    {
+      std::cerr << "[BLE] Bad SETCURRENTLIMIT value: " << valueStr << std::endl;
+      return;
+    }
+    std::cout << "[BLE] SETCURRENTLIMIT cab -> " << CabDownLimit::Clamp(amps) << " A" << std::endl;
+    uplift.SetCabDownCurrentLimitAmps(amps);
+  }
   else if (action == "SET")
   {
     try
@@ -1281,7 +1372,8 @@ static void handleBleCommand(UpLift &uplift, const std::string &rawCmd)
 static std::string buildPositionFeedback(UpLift &uplift)
 {
   std::ostringstream out;
-  out << "cab:" << uplift.GetCab() << ",tail:" << uplift.GetTail() << "," << uplift.SleepReport();
+  out << "cab:" << uplift.GetCab() << ",tail:" << uplift.GetTail()
+      << ",cabdowncurrentlimit:" << uplift.GetCabDownCurrentLimitAmps() << "," << uplift.SleepReport();
   return out.str();
 }
 

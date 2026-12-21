@@ -25,6 +25,7 @@ struct PlatformState {
     static constexpr uint16_t FLAG_MOVING = 1u << 2; // saved mid-move: the motors may have coasted on
     static constexpr uint16_t FLAG_APPROX = 1u << 3; // power was cut mid-move since the last limit switch
     static constexpr uint16_t FLAG_SLEEP_SET = 1u << 4; // the sleep times above are set (else: defaults)
+    static constexpr uint16_t FLAG_ILIM_SET  = 1u << 5; // cab_down_current_limit_dA is set (else: default)
 };
 
 class PositionStore {

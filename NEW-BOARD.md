@@ -18,6 +18,7 @@ disconnected from the platform.
 | Two rocker inputs at once | one wins | stop until everything is released |
 | Idle | stays on | sleeps (see below) |
 | Status | none | rocker backlights, board LEDs, buzzer |
+| Cab down current limit (phone) | not kept: 40 A after a restart | kept in the FRAM |
 | Rocker held at start-up | moves | ignored until released |
 
 The phone app's commands, the motor tuning, the limit-switch settings and the motor CAN IDs (driver cab 0,

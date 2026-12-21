@@ -4,6 +4,7 @@
 #include "../MotorSupervisor.hpp"
 #include "../RockerGate.hpp"
 #include "../StatusOutputs.hpp"
+#include "../CabDownLimit.hpp"
 
 using State = MotorSupervisor::State;
 using Command = RockerGate::Command;
@@ -591,4 +592,48 @@ constexpr bool BuzzerPlaysAndStops()
 }
 static_assert(BuzzerPlaysAndStops());
 static_assert(SleepTimer::WARNING_MS > 150 + 100 + 150 + 100 + 500); // beep ends before the shutdown
+
+// ---- Cab down current limit --------------------------------------------------------
+
+constexpr bool CabLimitOnlyWhileGoingDown()
+{
+  CabDownLimit l;
+  // holding still at 500: nothing to send (fresh configuration = default)
+  if (l.Next(500, 500, 40).needed)
+    return false;
+  // going up: still nothing
+  if (l.Next(1017, 500, 40).needed)
+    return false;
+  // going down: limit at the setting
+  CabDownLimit::Change c = l.Next(0, 500, 40);
+  if (!c.needed || !c.limited || c.amps != 40)
+    return false;
+  l.Applied(c);
+  if (l.Next(0, 400, 40).needed) // still going down: nothing new
+    return false;
+  c = l.Next(0, 300, 25); // setting changed mid-move: sent again
+  if (!c.needed || !c.limited || c.amps != 25)
+    return false;
+  l.Applied(c);
+  // arrived (within the deadband): back to normal
+  c = l.Next(0, 0.2, 25);
+  if (!c.needed || c.limited)
+    return false;
+  l.Applied(c);
+  return !l.Next(0, 0.2, 25).needed;
+}
+static_assert(CabLimitOnlyWhileGoingDown());
+
+constexpr bool CabLimitFailureRetriesAndResetForgets()
+{
+  CabDownLimit l;
+  const CabDownLimit::Change c = l.Next(0, 500, 40);
+  // not applied (a motor didn't answer): asked again next tick
+  if (!l.Next(0, 499, 40).needed)
+    return false;
+  l.Applied(c);
+  l.Reset(); // motors reconfigured mid-move: the limit must be sent again
+  return l.Next(0, 450, 40).needed && CabDownLimit::Clamp(500) == 120 && CabDownLimit::Clamp(-3) == 0;
+}
+static_assert(CabLimitFailureRetriesAndResetForgets());
 } // namespace
