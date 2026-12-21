@@ -2,8 +2,8 @@
 # Lines here are bash; build.sh adds them to the pi-gen config.
 
 # --- the uplift service: give ONE of these ---------------------------------
-# A checkout of the TBOSUplift repo, e.g. /home/you/TBOSUplift (built inside the image):
-UPLIFT_SRC=""
+# A checkout of the TBOSUplift repo on the build machine (built inside the image):
+UPLIFT_SRC="/home/tbos/TBOSUplift"
 # ...or a prebuilt aarch64 executable (built on a 64-bit Trixie Pi against
 # the same phoenix6 version as below):
 UPLIFT_BIN=""
@@ -47,8 +47,11 @@ WIFI_CHANNEL="6"
 # 1 = allow SSH over the Wi-Fi: ssh tbos@10.42.0.1
 WIFI_SSH="0"
 # Other TCP ports to open on the Wi-Fi, space separated (all others are blocked).
+# 1250 = Phoenix diagnostic server, for Phoenix Tuner X (connect to 10.42.0.1).
+# Anyone who joins the Wi-Fi can then change motor settings and firmware, and
+# run the motors from Tuner X: keep WIFI_PASS secret, or set "" once tuning is done.
 # Never open 8888: pigpio lets anyone who reaches it drive the GPIO pins.
-WIFI_OPEN_PORTS=""
+WIFI_OPEN_PORTS="1250"
 
 # --- login (debug UART J10, and SSH if WIFI_SSH=1) ------------------------------
 TARGET_HOSTNAME="tbos-uplift"

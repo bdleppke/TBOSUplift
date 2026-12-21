@@ -53,8 +53,9 @@ An x86 Linux PC also works with Docker, after registering arm64 emulation once:
 
 1. Clone this repo on the build machine, then `cd TBOSUplift/os-image`.
 2. `cp config.example config`, then edit `config`. Set **one** of these:
-   * `UPLIFT_SRC=/home/you/TBOSUplift`. The image build compiles it with CMake and then removes the
-     compilers.
+   * `UPLIFT_SRC=/home/tbos/TBOSUplift` (the default). The image build compiles it with CMake and then
+     removes the compilers. Check out the branch for the board first: `master` for the old Pi,
+     `new-board` for the CM4 controller.
    * `UPLIFT_BIN=/path/to/uplift`, a prebuilt aarch64 binary. Build it on a Trixie Pi against the same
      `phoenix6` version.
 
@@ -73,8 +74,11 @@ Join `TBOSWIFI` with the `WIFI_PASS` you built with. Phones may say "no internet
 keep using mobile data. Settings are in `config`:
 
 * `WIFI_SSH="1"` allows `ssh tbos@10.42.0.1`. Use a strong `FIRST_USER_PASS` with it.
-* `WIFI_OPEN_PORTS="1250"` opens other TCP ports. 1250 is the Phoenix diagnostics port that Tuner X uses; anyone
-  on the Wi-Fi can then change motor settings, so only open it for bench work.
+* `WIFI_OPEN_PORTS` opens other TCP ports. The default, `"1250"`, is the Phoenix diagnostic server, so
+  **Phoenix Tuner X** works over the Wi-Fi: join TBOSWIFI, then in Tuner X set the target to `10.42.0.1`
+  (port 1250). The server runs while the `uplift` service runs. Anyone on the Wi-Fi can then change motor
+  settings and firmware and run the motors, so keep `WIFI_PASS` secret, or set `WIFI_OPEN_PORTS=""` once
+  tuning is done.
 * **Never open 8888.** pigpio listens there and lets anyone who reaches it drive the GPIO pins.
 * `WIFI_AP="0"` turns Wi-Fi off.
 
