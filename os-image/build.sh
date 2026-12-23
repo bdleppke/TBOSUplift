@@ -81,8 +81,15 @@ if [ ! -d "$PIGEN_DIR/.git" ]; then
 	git clone --depth 1 --branch "$PI_GEN_REF" https://github.com/RPi-Distro/pi-gen "$PIGEN_DIR"
 else
 	git -C "$PIGEN_DIR" fetch --depth 1 origin tag "$PI_GEN_REF"
-	git -C "$PIGEN_DIR" checkout -q "$PI_GEN_REF"
+	git -C "$PIGEN_DIR" checkout -q -f "$PI_GEN_REF"
 fi
+# pi-gen sizes the image as our files + 20% + 200 MiB, then downloads fresh
+# package lists into it. That overflows a system this small ("No space left on
+# device" inside the image, however empty this machine's disk is), so add 1 GiB.
+# It stays empty: it compresses to almost nothing.
+PRERUN="$PIGEN_DIR/export-image/prerun.sh"
+sed -i 's/0\.2 + 200 \* 1024 \* 1024/0.2 + 1224 * 1024 * 1024/' "$PRERUN"
+grep -q '0\.2 + 1224 \* 1024 \* 1024' "$PRERUN" || { echo "Could not set the image size margin in $PRERUN"; exit 1; }
 
 # 2. Our stage, with Unix line endings and the run scripts executable
 STAGE="$PIGEN_DIR/stage-uplift"
